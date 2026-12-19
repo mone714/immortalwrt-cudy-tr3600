@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+from audit_source import PERSONAL, SECRETS, find
 from select_features import FEATURES, complete, defaults, from_inputs, leaked, render, selected
 
 SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
@@ -82,6 +83,31 @@ class Sources(unittest.TestCase):
         self.assertIn('CONFIG_TARGET_PREINIT_IP="192.168.10.1"', SEED)
         self.assertIn('CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT=y', SEED)
         self.assertIn('`192.168.10.1`', (ROOT / 'README.md').read_text(encoding='utf-8'))
+
+
+class Audit(unittest.TestCase):
+    # Put together here, or the audit would refuse this file.
+    def assertFound(self, label, *texts):
+        for text in texts:
+            self.assertEqual(find(text.encode(), SECRETS, PERSONAL), [label] if label else [], text)
+
+    def test_mail_addresses_are_refused(self):
+        self.assertFound('mail address', 'me' + '@gmail.com', 'Mail: First.Last+x' + '@mail.example-host.co.uk.',
+                         'x' + 'jerrykuku@gmail.com', 'jerrykuku@gmail.com' + '.cn')
+
+    def test_credits_and_lookalikes_are_not_mail_addresses(self):
+        self.assertFound(None, 'Jerryk <jerrykuku@gmail.com>', 'JOW@openwrt.org.', 'user@example.com', 'icon@2x.png',
+                         'uses: actions/checkout@3d3c42e5aac5', 'git@github.com:openwrt/mt76.git')
+
+    def test_subscription_links_are_refused(self):
+        host = 'https:' + '//sub.host.net'
+        self.assertFound('subscription link', host + '/api/v1/client/subscribe?token' + '=0123456789abcdef',
+                         host + ':8443/x?clash=1&amp;token' + '=0123456789abcdef', 'http:' + '//1.2.3.4/link' + '/AbCdEf0123456789?sub=3',
+                         host + '/s' + '/0123456789abcdef0123456789abcdef')
+
+    def test_ordinary_links_are_not_subscriptions(self):
+        self.assertFound(None, 'https://github.com/immortalwrt/luci.git', 'https://host/sub?token=$TOKEN',
+                         'https://host/subscribe', 'https://host/s/page', 'https://host/?key=value')
 
 
 class PageVersion(unittest.TestCase):
