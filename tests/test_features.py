@@ -9,19 +9,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from select_features import FEATURES, defaults, from_inputs, leaked, render, selected
+from select_features import FEATURES, complete, defaults, from_inputs, leaked, render, selected
 
 SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 
 class Selection(unittest.TestCase):
     def test_committed_seed_is_the_default_selection(self):
-        self.assertEqual(defaults(), {'quickstart', 'openclash'})
         self.assertEqual(render(SEED, defaults()), SEED)
 
     def test_every_feature_can_be_toggled_alone(self):
         for chosen in [{name} for name in FEATURES] + [set(), set(FEATURES)]:
-            self.assertEqual(selected(render(SEED, chosen)), chosen)
+            self.assertEqual(selected(render(SEED, chosen)), complete(chosen))
+
+    def test_a_feature_brings_what_it_cannot_do_without(self):
+        self.assertEqual(selected(render(SEED, {'quickstart'})), {'quickstart', 'istore'})
+        for item in FEATURES.values():
+            self.assertLessEqual(set(item.get('requires', [])), FEATURES.keys())
 
     def test_base_does_not_request_optional_packages(self):
         base = render(SEED, set()).splitlines()
@@ -45,11 +49,29 @@ class Workflow(unittest.TestCase):
         form = re.findall(r'^      (\w+):\n        description: (.+)\n        type: boolean\n        default: (\w+)$', text, re.M)
         expected = [(name, item['title'], str(item['default']).lower()) for name, item in FEATURES.items()]
         self.assertEqual([row for row in form if row[0] != 'release'], expected)
+        self.assertLessEqual(len(form), 25, 'GitHub accepts no more inputs')
 
     def test_inputs_accept_booleans_and_strings(self):
         values = {name: 'false' for name in FEATURES}
         values.update(samba=True, wireguard='true', release=True)
         self.assertEqual(from_inputs(json.dumps(values)), {'samba', 'wireguard'})
+
+
+class OpenClash(unittest.TestCase):
+    def test_only_the_save_error_is_changed(self):
+        changed = [line for patch in (ROOT / 'patches/luci').glob('*.patch')
+                   for line in patch.read_text(encoding='utf-8').splitlines() if line.startswith('+++ ')]
+        self.assertEqual(changed, ['+++ b/applications/luci-app-openclash/luasrc/view/openclash/config_merge_editor.htm'])
+
+    def test_a_palette_chosen_in_the_plugin_wins_over_the_theme(self):
+        folder = ROOT / 'package/luci-theme-fuckme/htdocs/luci-static/fuckme/css'
+        css = ''.join((folder / name).read_text(encoding='utf-8') for name in ('admin.css', 'fuckme.css'))
+        rules = [selector.strip().splitlines()[-1] for selector, body in re.findall(r'([^{}]+)\{([^{}]*)\}', css)
+                 if 'openclash' in selector and re.search(r'--(primary-color|bg-white|text-primary):', body)]
+        self.assertEqual(rules, ['html:not([data-plugin-colors]) [data-page^="admin-services-openclash"] .oc'])
+        header = (ROOT / 'package/luci-theme-fuckme/ucode/template/themes/fuckme/header.ut').read_text(encoding='utf-8')
+        self.assertIn("toggleAttribute('data-plugin-colors'", header)
+        self.assertNotIn('.dashboard-btn', css)
 
 
 class Sources(unittest.TestCase):

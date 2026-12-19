@@ -18,8 +18,14 @@ def defaults():
     return {name for name, item in FEATURES.items() if item['default']}
 
 
+def complete(chosen):
+    """Add the features that the chosen ones cannot be built without."""
+    return set(chosen).union(*(FEATURES[name].get('requires', []) for name in chosen if name in FEATURES))
+
+
 def render(seed, chosen):
-    """Return seed with exactly the chosen optional features enabled."""
+    """Return seed with exactly the chosen optional features, and what they require, enabled."""
+    chosen = complete(chosen)
     unknown = set(chosen) - FEATURES.keys()
     if unknown:
         raise ValueError('Unknown features: ' + ', '.join(sorted(unknown)))

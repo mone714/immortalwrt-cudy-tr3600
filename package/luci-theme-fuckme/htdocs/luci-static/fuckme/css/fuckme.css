@@ -458,8 +458,6 @@ input[type="checkbox"]:checked { border-color: var(--fill); background-color: va
 /* Colours these plugins hard-code for a light page. OpenClash uses one colour for both fills and text. */
 [data-page^="admin-services-openclash"] { --primary: var(--plugin-primary); }
 #app #page .title, #app #page .desc { color: var(--text-strong) !important; }
-[data-page^="admin-services-openclash"] .quick-actions-buttons .dashboard-btn { color: var(--tint-text) !important; background: var(--tint) !important; border-color: transparent !important; }
-[data-page^="admin-services-openclash"] .quick-actions-buttons .dashboard-btn:hover { background: var(--tint-hover) !important; }
 
 /* RAID, S.M.A.R.T. and port pages of the setup wizard: cards and spacing like everywhere else. */
 #app #page { color: var(--text-color); }

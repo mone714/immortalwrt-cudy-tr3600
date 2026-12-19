@@ -1,21 +1,9 @@
 {
-  "quickstart": {
-    "title": "网络向导（网口配置、磁盘阵列、S.M.A.R.T.）",
-    "default": true,
-    "packages": ["luci-app-quickstart", "quickstart", "kmod-md-raid0", "kmod-md-raid1", "kmod-md-raid10", "kmod-md-raid456"],
-    "files": ["usr/sbin/quickstart", "etc/init.d/quickstart", "usr/libexec/quickstart/idle-exit.sh", "usr/lib/lua/luci/controller/quickstart.lua", "www/luci-static/quickstart/index.js"]
-  },
   "openclash": {
     "title": "OpenClash 代理（含 Meta 内核）",
     "default": true,
     "packages": ["luci-app-openclash", "tr3600-mihomo"],
     "files": ["etc/init.d/openclash", "etc/openclash/core/clash_meta"]
-  },
-  "acceleration": {
-    "title": "网络加速（WED 无线硬件加速，实验性）",
-    "default": false,
-    "packages": ["luci-app-tr3600-wed"],
-    "files": ["usr/libexec/tr3600-wed", "www/luci-static/resources/view/network/tr3600-wed.js"]
   },
   "tailscale": {
     "title": "Tailscale 异地组网",
@@ -41,16 +29,66 @@
     "packages": ["luci-app-adguardhome", "adguardhome"],
     "files": ["usr/bin/AdGuardHome"]
   },
+  "https_dns_proxy": {
+    "title": "HTTPS DNS 代理",
+    "default": false,
+    "packages": ["luci-app-https-dns-proxy", "https-dns-proxy"],
+    "files": ["usr/sbin/https-dns-proxy", "etc/init.d/https-dns-proxy"]
+  },
+  "istore": {
+    "title": "iStore 应用商店（网络向导需要它）",
+    "default": true,
+    "packages": ["luci-app-store"],
+    "files": ["usr/lib/lua/luci/controller/store.lua", "www/luci-static/istore/index.js"]
+  },
+  "quickstart": {
+    "title": "网络向导（网口配置、磁盘阵列、S.M.A.R.T.）",
+    "default": true,
+    "requires": ["istore"],
+    "packages": ["luci-app-quickstart", "quickstart", "kmod-md-raid0", "kmod-md-raid1", "kmod-md-raid10", "kmod-md-raid456"],
+    "files": ["usr/sbin/quickstart", "etc/init.d/quickstart", "usr/libexec/quickstart/idle-exit.sh", "usr/lib/lua/luci/controller/quickstart.lua", "www/luci-static/quickstart/index.js"]
+  },
+  "run_installer": {
+    "title": "Run 安装器（安装 .run 软件包）",
+    "default": true,
+    "packages": ["luci-app-run"],
+    "files": ["usr/share/luci/menu.d/luci-app-run.json"]
+  },
+  "usb_modem": {
+    "title": "USB 上网（中兴 F40 / F50 Pro、手机共享、USB 网卡）与断网自动切换",
+    "default": true,
+    "packages": ["luci-app-tr3600-usb", "kmod-usb-net-cdc-ether", "kmod-usb-net-cdc-mbim", "kmod-usb-net-cdc-ncm", "kmod-usb-net-ipheth", "kmod-usb-net-qmi-wwan", "kmod-usb-net-rndis", "kmod-usb-net-rtl8152", "umbim", "uqmi", "usb-modeswitch", "usbmuxd", "usbutils"],
+    "files": ["sbin/usbmode", "etc/hotplug.d/net/30-tr3600-usb", "etc/hotplug.d/iface/30-tr3600-failover", "etc/init.d/tr3600-failover", "usr/libexec/tr3600-failover", "etc/uci-defaults/90-tr3600-usb", "etc/init.d/tr3600-usb", "usr/lib/lua/luci/tr3600_ports.lua"],
+    "modules": ["rndis_host", "cdc_ether", "cdc_ncm", "cdc_mbim", "qmi_wwan", "ipheth", "r8152"]
+  },
+  "diskman": {
+    "title": "磁盘管理",
+    "default": true,
+    "packages": ["luci-app-diskman"],
+    "files": ["usr/lib/lua/luci/controller/diskman.lua"]
+  },
+  "filemanager": {
+    "title": "文件管理器",
+    "default": true,
+    "packages": ["luci-app-filemanager"],
+    "files": ["usr/share/luci/menu.d/luci-app-filemanager.json"]
+  },
+  "ttyd": {
+    "title": "网页终端",
+    "default": true,
+    "packages": ["luci-app-ttyd"],
+    "files": ["usr/bin/ttyd"]
+  },
   "samba": {
     "title": "Samba 文件共享",
     "default": false,
     "packages": ["luci-app-samba4", "samba4-server"],
     "files": ["etc/init.d/samba4"]
   },
-  "https_dns_proxy": {
-    "title": "HTTPS DNS 代理",
+  "acceleration": {
+    "title": "网络加速（WED 无线硬件加速，实验性）",
     "default": false,
-    "packages": ["luci-app-https-dns-proxy", "https-dns-proxy"],
-    "files": ["usr/sbin/https-dns-proxy", "etc/init.d/https-dns-proxy"]
+    "packages": ["luci-app-tr3600-wed"],
+    "files": ["usr/libexec/tr3600-wed", "www/luci-static/resources/view/network/tr3600-wed.js"]
   }
 }

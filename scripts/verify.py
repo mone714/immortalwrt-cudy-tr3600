@@ -19,18 +19,12 @@ from select_features import FEATURES, selected
 TARGET = SRC / 'bin/targets/mediatek/filogic'
 BOARD = 'cudy_tr3600-v1'
 REQUIRED_FILES = [
-    'sbin/tempinfo', 'sbin/fw4', 'usr/bin/ttyd', 'sbin/usbmode',
-    'etc/hotplug.d/net/30-tr3600-usb', 'etc/hotplug.d/iface/30-tr3600-failover', 'etc/init.d/tr3600-failover', 'usr/libexec/tr3600-failover',
-    'etc/uci-defaults/90-tr3600-usb', 'etc/uci-defaults/30_luci-theme-fuckme', 'etc/uci-defaults/98-tr3600-feeds', 'etc/uci-defaults/99-tr3600', 'etc/board.d/99-tr3600-names',
-    'etc/init.d/tr3600-usb', 'usr/lib/lua/luci/tr3600_ports.lua', 'usr/libexec/tr3600-wifi-temp',
-    'etc/init.d/tr3600-fan', 'usr/libexec/tr3600-fan', 'usr/libexec/rpcd/tr3600.fan', 'usr/lib/tr3600-fan.sh',
+    'sbin/tempinfo', 'sbin/fw4', 'etc/uci-defaults/30_luci-theme-fuckme', 'etc/uci-defaults/98-tr3600-feeds', 'etc/uci-defaults/99-tr3600', 'etc/board.d/99-tr3600-names',
+    'usr/libexec/tr3600-wifi-temp', 'etc/init.d/tr3600-fan', 'usr/libexec/tr3600-fan', 'usr/libexec/rpcd/tr3600.fan', 'usr/lib/tr3600-fan.sh',
     'usr/share/rpcd/ucode/tr3600.home', 'usr/share/luci/menu.d/luci-app-tr3600-home.json',
     'www/luci-static/resources/view/tr3600-home.js', 'www/luci-static/fuckme/css/fuckme.css',
-    'usr/share/luci/menu.d/luci-app-filemanager.json', 'usr/share/luci/menu.d/luci-app-run.json',
-    'usr/lib/lua/luci/controller/diskman.lua', 'usr/lib/lua/luci/controller/store.lua', 'www/luci-static/istore/index.js',
 ]
-REQUIRED_MODULES = ['mt7996e', 'pwm-fan', 'rndis_host', 'cdc_ether', 'cdc_ncm', 'cdc_mbim', 'qmi_wwan', 'ipheth', 'r8152',
-                    'usb-storage', 'uas', 'nft_fullcone', 'nft_flow_offload']
+REQUIRED_MODULES = ['mt7996e', 'pwm-fan', 'usb-storage', 'uas', 'ntfs3', 'nft_fullcone', 'nft_flow_offload']
 PREBUILT = {'openclash': 'etc/openclash/core/clash_meta', 'quickstart': 'usr/sbin/quickstart'}
 
 
@@ -87,8 +81,6 @@ def check_files(rootfs, seed, chosen):
     if 'openclash' in chosen:
         page = 'usr/lib/lua/luci/view/openclash/config_merge_editor.htm'
         require('myEditor_def.value = OC_EDITOR_STREAM_MARKER' in (rootfs / page).read_text(encoding='utf-8'), 'OpenClash could not save its config page')
-        for name, piece in (('usr/lib/lua/luci/controller/openclash.lua', 'running = is_running()'), ('www/luci-static/resources/openclash/js/myip.js', 'if (data.running)')):
-            require(piece in (rootfs / name).read_text(encoding='utf-8'), 'OpenClash would show line names of an earlier configuration')
     require((rootfs / 'etc/rc.d/S13tr3600-fan').is_symlink(), 'the fan would wait for other services')
     require("country && band_name != '2g'" not in (rootfs / 'lib/wifi/mac80211.uc').read_text(encoding='utf-8'), '5 GHz would not get the default Wi-Fi name')
     require('network reload' in (rootfs / 'etc/hotplug.d/ieee80211/10-wifi-detect').read_text(encoding='utf-8'), 'Wi-Fi would stay off on the first start')
@@ -106,7 +98,8 @@ def check_files(rootfs, seed, chosen):
                 require(target.read_bytes() == source.read_bytes(), f'{source.name} is not the one of this firmware')
     require((rootfs / PAGE_VERSION).read_text().strip() == page_version(), 'browsers would keep the page scripts of another build')
     modules = {path.stem for path in (rootfs / 'lib/modules').rglob('*.ko')}
-    require(not set(REQUIRED_MODULES) - modules, f'kernel modules missing: {sorted(set(REQUIRED_MODULES) - modules)}')
+    wanted = {*REQUIRED_MODULES, *(name for feature in chosen for name in FEATURES[feature].get('modules', []))}
+    require(not wanted - modules, f'kernel modules missing: {sorted(wanted - modules)}')
     lan = re.search(r'^CONFIG_TARGET_PREINIT_IP="(.+)"$', seed, re.M).group(1)
     require(f'pi_ip="{lan}"' in (rootfs / 'lib/preinit/00_preinit.conf').read_text()
             and f'ipaddr "{lan}"' in (rootfs / 'etc/board.d/99-lan-ip').read_text(), f'default address is not {lan}')

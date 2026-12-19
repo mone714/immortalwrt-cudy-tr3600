@@ -5901,6 +5901,11 @@ pre.command-output {
   }
 }
 [data-page^="admin-services-openclash"] .oc {
+  border-radius: var(--radius-card);
+}
+/* OpenClash follows the theme until a mode or palette is chosen on its own page; then
+   header.ut sets data-plugin-colors and the plugin keeps the colours it ships with. */
+html:not([data-plugin-colors]) [data-page^="admin-services-openclash"] .oc {
   --bg-white: var(--oc-surface) !important;
   --bg-light: var(--oc-surface) !important;
   --bg-gray: var(--oc-surface) !important;
@@ -5916,6 +5921,8 @@ pre.command-output {
   --text-primary: var(--oc-text) !important;
   --text-secondary: var(--oc-text-muted) !important;
   --text-title: var(--oc-text) !important;
+  --scrollbar-thumb: var(--oc-scrollbar) !important;
+  --scrollbar-thumb-hover: var(--oc-accent-hover) !important;
   --primary-color: var(--oc-accent) !important;
   --primary-bright: var(--oc-accent) !important;
   --btn-primary-hover: var(--oc-accent-hover) !important;
@@ -5931,9 +5938,27 @@ pre.command-output {
   --primary-a60: var(--oc-accent-a60) !important;
   --radio-hover-bg: var(--oc-accent-a10) !important;
   --tab-hover-dark-bg: var(--oc-accent-a10) !important;
-  --scrollbar-thumb: var(--oc-scrollbar) !important;
-  --scrollbar-thumb-hover: var(--oc-accent-hover) !important;
-  border-radius: var(--radius-card);
+}
+html[data-plugin-colors] [data-page^="admin-services-openclash"] .oc {
+  --oc-surface: var(--bg-light);
+  --oc-surface-muted: var(--bg-gray);
+  --oc-control-bg: var(--bg-white);
+  --oc-border: var(--border-light);
+  --control-border: var(--border-light);
+  --oc-text: var(--text-primary);
+  --oc-text-muted: var(--text-secondary);
+  --oc-accent: var(--primary-color);
+  --oc-accent-hover: var(--btn-primary-hover);
+  --oc-accent-strong: var(--announcement-end);
+  --oc-accent-a5: var(--primary-a5);
+  --oc-accent-a10: var(--primary-a10);
+  --oc-accent-a20: var(--primary-a20);
+  --oc-accent-a30: var(--primary-a30);
+  --oc-accent-a40: var(--primary-a40);
+  --oc-accent-a50: var(--primary-a50);
+  --oc-accent-a60: var(--primary-a60);
+  --oc-scrollbar: var(--primary-color);
+  --accent-text: var(--text-on-primary);
 }
 [data-page^="admin-services-openclash"] .oc .developer-container,
 [data-page^="admin-services-openclash"] .oc .subscription-info-container {
