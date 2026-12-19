@@ -1,0 +1,23 @@
+#!/bin/sh
+# The interface of a USB network card is made when the card is plugged in. Only
+# leave room in front of the wired WAN for tr3600-failover, and take back the
+# interface an earlier version made in advance, unless it was changed. It
+# returns with the card.
+uci -q get system.@imm_init[0] >/dev/null || uci -q add system imm_init >/dev/null
+[ "$(uci -q get system.@imm_init[0].tr3600_usbwan)" != 2 ] || exit 0
+if [ "$(uci -q get network.wan)" = interface ] && [ -z "$(uci -q get network.wan.metric)" ]; then
+	uci -q set network.wan.metric='100'
+fi
+made="usb_manager='1'|usb_auto='1'|proto='dhcp'|device='[^']*'|metric='200'|ipv6='0'|peerdns='1'|defaultroute='1'|auto='1'|disabled='0'"
+if [ "$(uci -q get network.usbwan.usb_auto)" = 1 ] &&
+	! uci -q show network.usbwan | grep -qvE "^network\.usbwan(=interface|\.($made))\$"; then
+	uci -q delete network.usbwan
+	for zone in $(uci -q show firewall | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'); do
+		uci -q del_list "firewall.$zone.network=usbwan"
+	done
+	uci -q commit firewall
+fi
+uci -q commit network
+uci -q set system.@imm_init[0].tr3600_usbwan='2'
+uci -q commit system
+exit 0

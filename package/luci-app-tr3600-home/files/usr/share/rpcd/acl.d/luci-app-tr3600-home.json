@@ -1,0 +1,6 @@
+{
+  "luci-app-tr3600-home": {
+    "description": "Router home page",
+    "read": { "ubus": { "tr3600.home": [ "status", "history" ] } }
+  }
+}

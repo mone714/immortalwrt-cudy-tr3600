@@ -1,0 +1,10 @@
+luci-theme-fuckme is based on luci-theme-argon 3.2.0 by jerrykuku
+(https://github.com/jerrykuku/luci-theme-argon, Apache-2.0) as of commit
+5ee584a3bab1e8766c1adc9e0aae260ee766584d of https://github.com/immortalwrt/luci,
+which builds on luci-theme-material and the Argon template.
+
+Changed: every file, setting and interface has its own name, so both themes can
+be installed side by side; css/fuckme.css, new menu icons and default colours;
+the switch for light and dark mode is in the sidebar; the menu stays on screen
+between pages. The look follows luci-theme-maofan
+(https://github.com/huladabang/luci-theme-maofan, Apache-2.0).

@@ -1,0 +1,316 @@
+#!/bin/sh
+trap : USR1 # may come before the script is ready for it
+# Use the USB modem while the wired WAN is connected but its upstream is dead.
+# netifd already handles a lost cable or lease. It cannot see a dead upstream,
+# so probe through the WAN device and, if needed, put a better default route
+# through the USB device in front of the one netifd manages. It only runs while
+# both lines have an address and a gateway, see /etc/init.d/tr3600-failover.
+# Any one that answers will do. They are in different networks and countries, so
+# trouble on the way to some of them does not look like a dead upstream.
+TARGETS='223.5.5.5 119.29.29.29 180.76.76.76 1.1.1.1 8.8.8.8'
+HTTPS_TARGETS='https://223.5.5.5/ https://1.12.12.12/ https://1.1.1.1/ https://8.8.8.8/'
+# One ping stays running and asks one target through the WAN every INTERVAL seconds.
+# Listening to its answers costs next to nothing. Only silence starts a real check.
+INTERVAL=5
+PATIENCE=2          # seconds an answer may be late
+PINGS=720           # then a new ping is started
+QUIET_INTERVAL=15   # seconds between two checks of a WAN that only answers over HTTPS
+SINGLE_INTERVAL=300 # seconds between two looks at the lines while there is no choice
+RECHECK=3           # on the modem, check the dead WAN thoroughly at every third silence
+UP_AFTER=6          # answers in a row before the WAN is used again,
+UP_LIMIT=60         # doubled up to this many
+FLAPPING=600        # if it fails again within this many seconds
+STATE=/var/run/tr3600-failover
+CONNTRACK=/proc/net/nf_conntrack
+
+active=0 ok=0 good=0 silent=0 need=$UP_AFTER back=-$FLAPPING
+choice= returning= muted= quiet= state= changed=1 pinger= target=${TARGETS%% *}
+# An interface event, sent by hotplug. The line in the pipe ends the wait for the ping.
+trap 'changed=1; echo 2>/dev/null >&3' USR1
+
+log() { logger -t tr3600-failover "$*"; }
+device() { ubus -S call "network.interface.$1" status 2>/dev/null | jsonfilter -q -e '@.l3_device'; }
+age() { local age; age=$(ubus -S call "network.interface.$1" status 2>/dev/null | jsonfilter -q -e '@.uptime'); echo "${age:-0}"; }
+# netifd's default route on a device. Metric 1 is the one added here.
+default_route() { [ -n "$1" ] && ip -4 route show default dev "$1" 2>/dev/null | grep -vE " metric 1( |$)" | grep -m 1 '^default'; }
+gateway() { printf '%s\n' "$1" | sed -n 's/.* via \([^ ]*\).*/\1/p'; }
+uptime() { read -r now _ < /proc/uptime; now=${now%.*}; }
+
+# A process that was only just started can still lose any signal but KILL.
+# The ping may have ended long ago and its number may belong to something else now.
+deaf() {
+	local parent=
+	[ -n "$pinger" ] || return
+	read -r _ _ _ parent _ 2>/dev/null < "/proc/$pinger/stat"
+	[ "$parent" != $$ ] || kill -9 "$pinger" 2>/dev/null
+	wait "$pinger" 2>/dev/null
+	pinger=
+}
+
+# With a new pipe, no answer to an earlier ping is left in it.
+renew() {
+	deaf
+	rm -f "$STATE.pipe"
+	mkfifo "$STATE.pipe" 2>/dev/null || return
+	exec 3<> "$STATE.pipe"
+	rm -f "$STATE.pipe"
+}
+
+# Start the standing ping. It opens its own end of the pipe, so that it ends with
+# the next answer if this process is killed, and after an hour in any case.
+listen() {
+	patience=$PATIENCE
+	renew || return
+	ping -c "$PINGS" -i "$INTERVAL" -I "$wan" "$target" 2>/dev/null > /proc/self/fd/3 3>&- 9>&- &
+	pinger=$!
+}
+
+# Wait for an answer. Fails after silence, and at once after an event.
+heard() {
+	local line code
+	while [ -z "$changed" ]; do
+		line=
+		read -r -t "$1" -u 3 line 2>/dev/null
+		code=$?
+		case "$line" in
+			*' bytes from '*) return 0 ;;
+			'PING '*) continue ;;
+			'--- '*) listen; continue ;; # it has sent all its pings
+			'') [ "$code" != 0 ] || continue ;;
+		esac
+		# Without a pipe the read fails at once, which must not make this a busy loop.
+		[ "$code" -gt 128 ] || [ "$code" = 0 ] || [ -n "$changed" ] || sleep "$INTERVAL"
+		return 1
+	done
+	return 1
+}
+
+# Ask all at once, so that many silent targets take no longer than one.
+ask() { for address in $TARGETS; do ping -c 1 -W "${2:-2}" -I "$1" "$address" >/dev/null 2>&1 && echo "$address" & done; }
+# The certificate check also rules out a login page.
+ask_https() {
+	for url in $HTTPS_TARGETS; do
+		curl -s -o /dev/null -m 4 --noproxy '*' --interface "$1" "$url" && echo https &
+	done
+}
+# From now on the standing ping asks the one that answered first.
+online() {
+	set -- $(ask "$wan"; wait)
+	[ -n "$1" ] || return
+	target=$1 quiet=
+}
+# Some upstreams drop pings, and on a busy line answers are late. Ask again, with
+# more time and over HTTPS too, before giving up.
+wan_online() {
+	local answer
+	online && return
+	set -- $(ask "$wan" 4; ask_https "$wan"; wait)
+	[ -n "$1" ] || return
+	quiet=1
+	for answer; do
+		[ "$answer" = https ] || { target=$answer quiet=; break; }
+	done
+	return 0
+}
+
+report() {
+	[ "$state" = "$1" ] && return
+	state=$1
+	printf '%s\n' "$state" > "$STATE"
+}
+
+# Connections keep the address of the line they started on and cannot move.
+forget() {
+	local address
+	for address in $(ip -4 addr show dev "$1" 2>/dev/null | sed -n 's/^ *inet \([0-9.]*\).*/\1/p'); do
+		echo "$address" > "$CONNTRACK"
+	done
+}
+
+# The DNS server of the WAN is often the upstream router itself. It stays in reach
+# without its upstream and may then answer every name with its own address. With
+# its queries refused, dnsmasq turns to the servers of the USB line at once.
+mute() {
+	[ "$muted" = "$wan" ] && return
+	nft -f - 2>/dev/null <<-EOF || return
+		table inet tr3600_failover
+		delete table inet tr3600_failover
+		table inet tr3600_failover {
+			chain output {
+				type filter hook output priority filter; policy accept;
+				oifname "$wan" meta l4proto { tcp, udp } th dport 53 drop
+			}
+		}
+	EOF
+	muted=$wan
+	# Forget the answers it gave so far.
+	killall -HUP dnsmasq 2>/dev/null
+}
+
+hold() {
+	local via
+	via=$(gateway "$usbroute")
+	ip -4 route replace default ${via:+via $via} dev "$usb" metric 1 || return 1
+	# The USB line has no IPv6. Refuse it at once, so clients fall back to IPv4.
+	ip -6 route replace unreachable 2000::/3 metric 1 2>/dev/null
+	mute
+	return 0
+}
+
+release() {
+	local dev line
+	# Other interfaces may use metric 1 too. Leave theirs alone.
+	dev=$(device usbwan)
+	[ -z "$dev" ] || ip -4 route show default dev "$dev" 2>/dev/null | grep -E " metric 1( |$)" | while read -r line; do
+		case "$line" in *" dev $dev "*) ;; *) line="$line dev $dev" ;; esac
+		ip -4 route del $line 2>/dev/null
+	done
+	ip -6 route del unreachable 2000::/3 metric 1 2>/dev/null
+	nft delete table inet tr3600_failover 2>/dev/null
+	active=0 ok=0 good=0 silent=0 muted=
+}
+
+enter() {
+	# A setup wizard may have rewritten the WAN without a metric, and nothing
+	# can be placed in front of metric 0. The line is dead, so reconnect it.
+	case "$wanroute" in
+		*' metric '*) ;;
+		*)
+			case "$(uci -q get network.wan.metric)" in ''|0) ;; *) report blocked; return ;; esac
+			[ -z "$(uci changes network)" ] || { report blocked; return; }
+			uci -q set network.wan.metric='100' && uci commit network && ubus call network reload
+			state=
+			return
+			;;
+	esac
+	# The modem may have left since it answered. Take back what hold did so far.
+	hold || { release; report offline; return; }
+	# Every switch cuts connections, so do not trust a WAN again soon that keeps failing.
+	uptime
+	if [ $((now - back)) -lt "$FLAPPING" ]; then
+		need=$((need * 2))
+		[ "$need" -le "$UP_LIMIT" ] || need=$UP_LIMIT
+	else
+		need=$UP_AFTER
+	fi
+	active=1 ok=0 good=0 silent=0 returning=
+	forget "$wan"
+	log "Wired upstream is dead, using $usb"
+	report usb
+}
+
+leave() {
+	release
+	forget "$usb"
+	uptime
+	back=$now
+	log "Wired upstream is back, using $wan"
+	report wan
+}
+
+look_up() {
+	wan=$(device wan) usb=$(device usbwan)
+	wanroute=$(default_route "$wan") usbroute=$(default_route "$usb")
+	[ -n "$wanroute" ] && [ -n "$usbroute" ]
+}
+
+# At the start and after each event
+follow() {
+	changed= choice=
+	if ! look_up; then
+		# Only one line is left, which the normal routes already use.
+		renew
+		[ "$active$returning" = 0 ] || release
+		returning=
+		[ -z "$usbroute" ] || returning=1
+		report single
+		return
+	fi
+	# A restarted upstream router hands out leases before it is online itself.
+	# Stay on the modem until the WAN has answered.
+	case "$active$returning$wanroute" in
+		1*|01*' metric '*) hold ;;
+	esac
+	choice=1
+	listen
+}
+
+answered() {
+	quiet= silent=0 patience=$((INTERVAL + PATIENCE))
+	if [ "$active" = 1 ]; then
+		ok=$((ok + 1))
+		if [ "$ok" -ge "$need" ]; then
+			leave
+		elif [ $((ok % UP_AFTER)) = 0 ] && [ -z "$(ask "$usb"; wait)" ]; then
+			leave # no reason to wait longer: the modem is dead too
+		fi
+		return
+	fi
+	[ -z "$returning" ] || { release; forget "$usb"; }
+	returning=
+	report wan
+}
+
+unanswered() {
+	local answered_by
+	if [ "$active" = 1 ]; then
+		# One lost answer does not count against a WAN that is coming back.
+		if [ "$ok" -gt 0 ] && online; then listen; return; fi
+		patience=$((INTERVAL + PATIENCE)) ok=0 silent=$((silent + 1))
+		[ $((silent % RECHECK)) = 0 ] || return
+		if ! wan_online; then
+			good=0
+			# Events tell about changes. This is only to be safe.
+			[ $((silent % (RECHECK * 10))) != 0 ] || changed=1
+		elif [ -z "$quiet" ]; then
+			listen
+		else
+			good=$((good + 1))
+			[ $((good * RECHECK)) -lt "$need" ] || leave
+		fi
+	elif wan_online; then
+		answered_by=$quiet
+		answered
+		quiet=$answered_by
+		if [ -n "$quiet" ]; then patience=$QUIET_INTERVAL; else listen; fi
+	else
+		# The modem is only probed, and its data only used, at this point.
+		look_up || { changed=1; return; }
+		if [ -n "$(ask "$usb"; wait)" ]; then
+			enter
+		else
+			[ -z "$returning" ] || release
+			returning=
+			report offline
+		fi
+		[ "$active" = 1 ] || patience=$((INTERVAL + PATIENCE))
+		# Only a change of the settings helps, which comes with an event.
+		[ "$state" != blocked ] || patience=60
+	fi
+}
+
+# For the init script: are there two lines to choose from?
+if [ "$1" = lines ]; then
+	look_up && exit
+	# Clean up after one that was killed. One that runs holds the lock.
+	exec 9> "$STATE.lock"
+	flock -n 9 && { release; rm -f "$STATE"; }
+	exit 1
+fi
+# One that is being stopped still has to take back its routes.
+exec 9> "$STATE.lock"
+flock 9
+release
+# A WAN that came up after the modem may belong to an upstream that is still starting.
+[ "$(age wan)" -ge "$(age usbwan)" ] || returning=1
+trap 'release; deaf; rm -f "$STATE" "$STATE.pipe"; exit 0' TERM INT
+while :; do
+	[ -z "$changed" ] || follow
+	if [ -z "$choice" ]; then
+		heard "$SINGLE_INTERVAL" || changed=1
+	elif heard "$patience"; then
+		answered
+	elif [ -z "$changed" ]; then
+		unanswered
+	fi
+done

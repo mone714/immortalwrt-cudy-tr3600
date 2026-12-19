@@ -1,0 +1,13 @@
+#!/bin/sh
+# 99-default-settings-chinese replaces the package server of ImmortalWrt with a
+# mirror unless another one is set. Keep the official server, and bring a router
+# that already got the mirror back to it. Only once, so a later choice stays.
+uci -q get system.@imm_init[0] >/dev/null || uci -q add system imm_init >/dev/null
+uci -q get system.@imm_init[0].tr3600_feeds >/dev/null && exit 0
+uci -q set system.@imm_init[0].tr3600_feeds='1'
+case "$(uci -q get system.@imm_init[0].apk_mirror)" in
+	''|https://mirrors.vsean.net/openwrt)
+		uci -q set system.@imm_init[0].apk_mirror='https://downloads.immortalwrt.org';;
+esac
+uci -q commit system
+exit 0

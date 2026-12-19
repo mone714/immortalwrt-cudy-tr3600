@@ -1,0 +1,16 @@
+diff --git a/package/emortal/autocore/files/tempinfo b/package/emortal/autocore/files/tempinfo
+index c9fbd6d..b652a53 100755
+--- a/package/emortal/autocore/files/tempinfo
++++ b/package/emortal/autocore/files/tempinfo
+@@ -12,6 +12,11 @@ ipq40xx/*|ipq806x/*)
+ mediatek/mt7622)
+ 	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/wl*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+ 	;;
++mediatek/filogic)
++	# rpcd waits for this script, so never ask the firmware of the radio here.
++	/usr/libexec/tr3600-wifi-temp
++	wifi_temp="$(awk 'FNR == NR {now = $1; next} FNR == 1 {if (now - $1 > 15) exit; next} {printf("%.1f°C ", $2 / 1000)}' "/proc/uptime" "/var/run/tr3600-wifi-temp" 2>"/dev/null" | awk '$1=$1')"
++	;;
+ *)
+ 	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+ 	;;

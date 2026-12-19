@@ -1,0 +1,142 @@
+name: 编译 TR3600 固件
+run-name: TR3600 固件 #${{ github.run_number }}
+# The inputs mirror features.json; tests/test_features.py keeps them in step.
+on:
+  workflow_dispatch:
+    inputs:
+      quickstart:
+        description: 网络向导（网口配置、磁盘阵列、S.M.A.R.T.）
+        type: boolean
+        default: true
+      openclash:
+        description: OpenClash 代理（含 Meta 内核）
+        type: boolean
+        default: true
+      acceleration:
+        description: 网络加速（WED 无线硬件加速，实验性）
+        type: boolean
+        default: false
+      tailscale:
+        description: Tailscale 异地组网
+        type: boolean
+        default: false
+      zerotier:
+        description: ZeroTier 异地组网
+        type: boolean
+        default: false
+      wireguard:
+        description: WireGuard VPN
+        type: boolean
+        default: false
+      adguardhome:
+        description: AdGuard Home 去广告
+        type: boolean
+        default: false
+      samba:
+        description: Samba 文件共享
+        type: boolean
+        default: false
+      https_dns_proxy:
+        description: HTTPS DNS 代理
+        type: boolean
+        default: false
+      release:
+        description: 编译通过后发布到 Releases
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    name: 编译并校验
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: 应用勾选的插件
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          set -o pipefail
+          python3 scripts/select_features.py --inputs "$INPUTS" | tee features.txt
+          { echo '### 本次编译的可选插件'; cat features.txt; } >> "$GITHUB_STEP_SUMMARY"
+      - name: 准备编译环境
+        run: bash scripts/ci_environment.sh
+      - name: 准备固定版本的源码和配置
+        run: python3 -u scripts/prepare.py
+      - name: 恢复源码包缓存
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: immortalwrt/dl
+          key: dl-${{ hashFiles('sources.json', 'config.seed', 'package/**/Makefile') }}
+          restore-keys: dl-
+      - name: 下载源码包
+        working-directory: immortalwrt
+        timeout-minutes: 60
+        run: |
+          for attempt in 1 2 3; do
+            make -j8 download && exit 0
+            echo "::warning::第 $attempt 次下载未完成，重试"
+          done
+          make -j1 V=s download
+      - name: 编译
+        working-directory: immortalwrt
+        timeout-minutes: 290
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee ../build.log && exit 0
+          echo '::warning::并行编译失败，改用单线程输出详细日志'
+          make -j1 V=s > ../build-verbose.log 2>&1 && exit 0
+          tail -n 200 ../build-verbose.log
+          exit 1
+      - name: 校验并整理固件
+        run: |
+          python3 -u scripts/verify.py
+          cp features.txt dist/
+          { echo '### SHA256'; echo '```'; grep sysupgrade dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tr3600-firmware-${{ github.run_number }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 30
+      - name: 失败时保留日志和未校验的固件
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: UNVERIFIED-${{ github.run_number }}
+          path: |
+            build.log
+            build-verbose.log
+            immortalwrt/bin/targets/mediatek/filogic/*sysupgrade.bin
+          if-no-files-found: ignore
+          retention-days: 7
+  release:
+    name: 发布到 Releases
+    needs: build
+    if: inputs.release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: tr3600-firmware-${{ github.run_number }}
+          path: dist
+      - name: 核对哈希并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: build-${{ github.run_number }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          {
+            echo '仅适用于 Cudy TR3600 v1（R126）。镜像内容已自动校验，尚未经过真机验证。'
+            echo
+            cat dist/features.txt
+          } > notes.md
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --prerelease \
+            --title "TR3600 固件 #${TAG#build-}" --notes-file notes.md

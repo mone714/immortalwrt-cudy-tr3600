@@ -1,0 +1,2 @@
+config fan 'main'
+	option curve '38:0 40:25 65:44 72:63 80:82 88:100'

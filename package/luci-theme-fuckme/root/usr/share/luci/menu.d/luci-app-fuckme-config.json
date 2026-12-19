@@ -1,0 +1,14 @@
+{
+	"admin/system/fuckme-config": {
+		"title": "fuckme Config",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "fuckme-config"
+		},
+		"depends": {
+			"acl": [ "luci-app-fuckme-config" ],
+			"uci": { "fuckme": true }
+		}
+	}
+}

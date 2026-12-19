@@ -1,0 +1,10 @@
+# A line has come, gone or changed: start or stop the failover daemon, or tell it (USR1).
+case "$INTERFACE" in
+	wan|usbwan)
+		/etc/init.d/tr3600-failover running && running=1 || running=
+		if [ -n "$running" ] || /etc/init.d/tr3600-failover enabled; then
+			/etc/init.d/tr3600-failover start
+			[ -z "$running" ] || ubus call service signal '{"name":"tr3600-failover","signal":10}' 2>/dev/null
+		fi
+		;;
+esac

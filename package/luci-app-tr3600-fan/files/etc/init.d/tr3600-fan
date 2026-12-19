@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# Before the network and OpenClash, whose start can take a while.
+START=13
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/libexec/tr3600-fan
+	procd_set_param respawn 3600 2 0
+	procd_close_instance
+}
+
+service_stopped() { /usr/libexec/tr3600-fan release; }
+reload_service() { procd_send_signal tr3600-fan '*' HUP; }
+service_triggers() { procd_add_reload_trigger tr3600_fan; }

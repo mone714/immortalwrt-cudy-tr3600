@@ -1,0 +1,10 @@
+#!/bin/sh
+# The DoH proxy takes over dnsmasq upstreams as soon as it runs. Leave that
+# choice to the user, because it competes with OpenClash and AdGuard Home.
+# This script also runs after every sysupgrade, so decide only once.
+uci -q get system.@imm_init[0] >/dev/null || uci -q add system imm_init >/dev/null
+uci -q get system.@imm_init[0].tr3600_doh >/dev/null && exit 0
+[ ! -x /etc/init.d/https-dns-proxy ] || /etc/init.d/https-dns-proxy disable
+uci -q set system.@imm_init[0].tr3600_doh='1'
+uci -q commit system
+exit 0

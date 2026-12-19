@@ -1,0 +1,115 @@
+#!/usr/bin/ucode
+// Keep the last 24 hours for the home page, in memory only. Times are
+// monotonic, so setting the clock after boot cannot distort them.
+// Samples come straight from /proc and /sys to keep every other daemon asleep.
+'use strict';
+
+import { rename, unlink, writefile } from 'fs';
+import { init, run, timer } from 'uloop';
+import { NET, RECORD, ask, connections, default_device, line_in_use, load, now, owner, physical, read_record, text } from 'tr3600.net';
+
+const STEP = 300, DAY = 86400, SAMPLE = 10, SAVE = 60;
+const LINES = [ 'wan', 'usb', 'off' ], KINDS = [ 'tcp', 'udp', 'other' ];
+
+let points = read_record(), last, point, saved, counted;
+let uplinks = {};
+
+function begin() {
+	point = {
+		down: 0, up: 0, devices: null, seconds: { wan: 0.0, usb: 0.0, off: 0.0 }, entered: { wan: 0, usb: 0, off: 0 },
+		loads: [ 0, 0, 0 ], loaded: 0, connections: { tcp: 0, udp: 0, other: 0 }, counted: 0
+	};
+	// Look the uplinks up again now and then, in case a port changed its role.
+	uplinks = {};
+}
+
+function total() {
+	return point.seconds.wan + point.seconds.usb + point.seconds.off;
+}
+
+function look() {
+	const device = default_device();
+	if (device && !uplinks[device]) {
+		const answer = ask('network.interface', 'dump');
+		if (!answer)
+			return null;
+		const item = owner(answer.interface, device);
+		uplinks[device] = { port: physical(item?.device ?? device), usb: item?.interface == 'usbwan' };
+	}
+	const uplink = uplinks[device], counter = name => int(text(`${NET}/${uplink.port}/statistics/${name}_bytes`));
+	return { line: line_in_use(device, uplink?.usb), ...(uplink ? { port: uplink.port, down: counter('rx'), up: counter('tx') } : {}) };
+}
+
+function save(time) {
+	if (point.devices == null) {
+		const devices = ask('tr3600.home', 'status')?.devices;
+		point.devices = devices ? length(devices) : null;
+	}
+	const mean = (sum, count, scale) => count ? int(sum * scale / count + 0.5) : null;
+	const all = [ ...filter(points, entry => entry[0] > time - DAY), [
+		int(time), int(point.down / total()), int(point.up / total()), point.devices,
+		...map(LINES, line => int(point.seconds[line] + 0.5)), point.entered.usb, point.entered.off,
+		...map(point.loads, sum => mean(sum, point.loaded, 100)), ...map(KINDS, kind => mean(point.connections[kind], point.counted, 1))
+	] ];
+	// Out of memory: the older record is still good, and the next try is a minute away.
+	if (writefile(`${RECORD}.new`, sprintf('%J', all)) == null)
+		unlink(`${RECORD}.new`);
+	else
+		rename(`${RECORD}.new`, RECORD);
+	saved = time;
+	return all;
+}
+
+function sample() {
+	const time = now() / 1000.0, seen = look(), before = last, means = load();
+	if (means) {
+		point.loads = map(point.loads, (sum, i) => sum + means[i]);
+		point.loaded++;
+	}
+	// The table may hold tens of thousands of entries.
+	if (counted == null || time - counted > SAVE - SAMPLE / 2) {
+		const found = connections();
+		counted = time;
+		if (found) {
+			for (let kind in KINDS)
+				point.connections[kind] += found[kind];
+			point.counted++;
+		}
+	}
+	// netifd may be restarting; the next answer covers the time in between.
+	if (!seen)
+		return;
+	last = { ...seen, time };
+	saved ??= time;
+	if (!before || time - before.time > SAVE)
+		return;
+	// Waiting for the first connection after boot is not an outage.
+	if (!length(points) && total() < SAVE && total() == point.seconds.off && before.line == 'off' && seen.line != 'off')
+		return begin();
+
+	point.seconds[before.line] += time - before.time;
+	// A counter that went back belongs to a new interface.
+	if (seen.port && seen.port == before.port && seen.down >= before.down && seen.up >= before.up) {
+		point.down += seen.down - before.down;
+		point.up += seen.up - before.up;
+	}
+	if (seen.line != before.line)
+		point.entered[seen.line]++;
+
+	if (total() > STEP - SAMPLE / 2) {
+		points = save(time);
+		begin();
+	}
+	else if (seen.line != before.line || time - saved > SAVE - SAMPLE / 2)
+		save(time);
+}
+
+begin();
+// Not a sleeping loop: once connected to ubus, only uloop reacts to SIGTERM.
+init();
+let next;
+next = timer(1, () => {
+	next.set(SAMPLE * 1000);
+	sample();
+});
+run();

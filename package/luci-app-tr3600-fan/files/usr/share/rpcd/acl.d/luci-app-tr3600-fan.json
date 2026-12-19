@@ -1,0 +1,7 @@
+{
+  "luci-app-tr3600-fan": {
+    "description": "TR3600 fan status, curve and speed test",
+    "read": { "ubus": { "tr3600.fan": [ "status" ] } },
+    "write": { "ubus": { "tr3600.fan": [ "save", "calibrate", "cancel", "output", "record" ] } }
+  }
+}

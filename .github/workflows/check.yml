@@ -1,0 +1,33 @@
+name: 检查源码与配置
+# Unit tests plus a configuration check of every feature set. No firmware build.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/audit_source.py
+      - run: python3 -m unittest discover -s tests
+      - run: sudo sh tests/failover.sh
+  configuration:
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        selection: ['', '--all']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential clang llvm gawk gettext libncurses-dev libssl-dev rsync swig unzip zlib1g-dev python3-setuptools
+      - run: python3 scripts/select_features.py ${{ matrix.selection }}
+      - run: python3 -u scripts/prepare.py

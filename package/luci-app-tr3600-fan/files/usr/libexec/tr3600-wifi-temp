@@ -1,0 +1,27 @@
+#!/bin/sh
+# A Wi-Fi temperature comes from the firmware of the radio. While that does not
+# answer, reading one blocks for seconds and cannot even be killed, and rpcd
+# would keep every page of LuCI waiting. So nobody reads it directly: this
+# leaves the values in a file, behind the uptime they were read at.
+# "wait" gives the very first reading a moment to arrive.
+FILE=/var/run/tr3600-wifi-temp
+
+if [ "$1" != read ]; then
+	"$0" read </dev/null >/dev/null 2>&1 9>&- &
+	[ "$1" != wait ] || ucode -e 'sleep(100)'
+	exit 0
+fi
+
+exec 9>/var/lock/tr3600-wifi-temp.lock
+flock -n 9 || exit 0
+values=
+for d in /sys/class/hwmon/hwmon*; do
+	name= value=
+	read -r name 2>/dev/null < "$d/name"
+	case "$name" in mt7996_*) ;; *) continue;; esac
+	read -r value 2>/dev/null < "$d/temp1_input"
+	[ -z "$value" ] || values="$values$name $value
+"
+done
+read -r uptime _ < /proc/uptime
+printf '%s\n%s' "${uptime%.*}" "$values" > "$FILE.new" && mv -f "$FILE.new" "$FILE"

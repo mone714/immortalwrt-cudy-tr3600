@@ -1,0 +1,427 @@
+Subject: wifi: mt76: mt7996: support WED v3.1 (MT7987)
+
+Use the WED v3.1 block of the MT7987 with MT7990 (and MT7992) devices on a
+single PCIe interface. WED stays disabled unless the wed_enable module
+parameter is set.
+
+ - add the rx data ring which is filled by WED v3.1 and pass the HW-RRO 3.1
+   ring to WED
+ - give WED the tx tokens 0-16383 and the host 16384-31743. Both ranges fit
+   into the 15 bit token field of the firmware and never overlap, so tokens do
+   not have to change owner once the first flow is offloaded
+ - keep the tx done interrupts of band 0 and 1 enabled while WED v3.1 is used
+ - fall back to the software path if WED cannot be attached, or if the device
+   uses two PCIe interfaces, as the MT7987 has a single WED
+
+Without an attached WED v3.1 the rings, interrupts and the token range are the
+same as before.
+
+Origin: MediaTek mtk-openwrt-feeds
+ commit c24f2ab0213a1356a4c9d6aade0142c32e44f1e1 (WED 3.1 parts only)
+The split of the token range comes from vendor mt76 patch 0054 ("add debug
+tools"); here it only takes effect after WED v3.1 was attached.
+Ported to mt76 d51a5f8f on top of the ImmortalWrt mt76 patches.
+
+Needs the matching mtk_wed kernel patch, struct mtk_wed_device changes.
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -160,6 +160,7 @@ enum mt76_rxq_id {
+ 	MT_RXQ_RRO_RXDMAD_C,
+ 	MT_RXQ_NPU0,
+ 	MT_RXQ_NPU1,
++	MT_RXQ_WED_RX_DATA,
+ 	__MT_RXQ_MAX
+ };
+ 
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -44,6 +44,17 @@ static int mt7996_poll_tx(struct napi_st
+ 	return 0;
+ }
+ 
++static bool mt7996_wed_is_v3_1(struct mt7996_dev *dev)
++{
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
++
++	return mtk_wed_device_active(wed) && wed->version == MTK_WED_HW_V3_1;
++#else
++	return false;
++#endif
++}
++
+ static void mt7996_dma_config(struct mt7996_dev *dev)
+ {
+ #define Q_CONFIG(q, wfdma, int, id) do {		\
+@@ -127,6 +138,18 @@ static void mt7996_dma_config(struct mt7
+ 				   MT7996_RXQ_RRO_RXDMAD_C);
+ 	}
+ 
++	/* WED v3.1 delivers the rx data to the host through its own ring */
++	if (mt7996_wed_is_v3_1(dev)) {
++		if (is_mt7996(&dev->mt76)) /* no spare rx ring, use a tx one */
++			RXQ_CONFIG(MT_RXQ_WED_RX_DATA, WFDMA0,
++				   MT_INT_RX_DONE_WED_RX_DATA_MT7996,
++				   MT7996_TXQ_WED_RX);
++		else
++			RXQ_CONFIG(MT_RXQ_WED_RX_DATA, WFDMA0,
++				   MT_INT_RX_DONE_WED_RX_DATA,
++				   MT7996_RXQ_WED_RX_DATA);
++	}
++
+ 	/* data tx queue */
+ 	if (is_mt7996(&dev->mt76)) {
+ 		if (dev->hif2) {
+@@ -352,10 +375,16 @@ void mt7996_dma_start(struct mt7996_dev
+ 	if (mt7996_band_valid(dev, MT_BAND2))
+ 		irq_mask |= MT_INT_BAND2_RX_DONE | MT_INT_TX_RX_DONE_EXT;
+ 
++	/* WED v3.1 relies on these staying enabled after the WED start */
++	if (mt7996_wed_is_v3_1(dev))
++		irq_mask |= MT_INT_TX_DONE_BAND0 | MT_INT_TX_DONE_BAND1;
++
+ 	if (mtk_wed_device_active(wed) && wed_reset) {
+ 		u32 wed_irq_mask = irq_mask;
+ 
+-		wed_irq_mask |= MT_INT_TX_DONE_BAND0 | MT_INT_TX_DONE_BAND1;
++		/* MT_RXQ_WED_RX_DATA has an interrupt on WED v3.1 only */
++		wed_irq_mask |= MT_INT_TX_DONE_BAND0 | MT_INT_TX_DONE_BAND1 |
++				MT_INT_RX(MT_RXQ_WED_RX_DATA);
+ 		mt76_wr(dev, MT_INT_MASK_CSR, wed_irq_mask);
+ 		mtk_wed_device_start(wed, wed_irq_mask);
+ 	}
+@@ -626,7 +655,8 @@ void mt7996_dma_rro_start(struct mt7996_
+ 
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
+ 		irq_mask = dev->mt76.mmio.irqmask |
+-			   MT_INT_TX_DONE_BAND2;
++			   MT_INT_TX_DONE_BAND2 |
++			   MT_INT_RX(MT_RXQ_WED_RX_DATA);
+ 
+ 		mt76_wr(dev, MT_INT_MASK_CSR, irq_mask);
+ 		mtk_wed_device_start_hw_rro(&dev->mt76.mmio.wed, irq_mask,
+@@ -738,7 +768,8 @@ int mt7996_dma_init(struct mt7996_dev *d
+ 		return ret;
+ 
+ 	/* rx data queue for band0 and mt7996 band1 */
+-	if (mtk_wed_device_active(wed) && mtk_wed_get_rx_capa(wed)) {
++	if (mtk_wed_device_active(wed) && mtk_wed_get_rx_capa(wed) &&
++	    !mt7996_wed_is_v3_1(dev)) {
+ 		dev->mt76.q_rx[MT_RXQ_MAIN].flags = MT_WED_Q_RX(0);
+ 		dev->mt76.q_rx[MT_RXQ_MAIN].wed = wed;
+ 	}
+@@ -751,6 +782,23 @@ int mt7996_dma_init(struct mt7996_dev *d
+ 	if (ret)
+ 		return ret;
+ 
++	/* rx data queue filled by WED v3.1 */
++	if (mt7996_wed_is_v3_1(dev) && mtk_wed_get_rx_capa(wed)) {
++		dev->mt76.q_rx[MT_RXQ_WED_RX_DATA].flags = MT_WED_Q_RX(0);
++		dev->mt76.q_rx[MT_RXQ_WED_RX_DATA].wed = wed;
++
++		rx_base = is_mt7996(&dev->mt76) ?
++			  MT_TXQ_RING_BASE(0) :
++			  MT_RXQ_RING_BASE(MT_RXQ_WED_RX_DATA);
++		ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_WED_RX_DATA],
++				       MT_RXQ_ID(MT_RXQ_WED_RX_DATA),
++				       MT7996_RX_RING_SIZE,
++				       MT_RX_BUF_SIZE,
++				       rx_base);
++		if (ret)
++			return ret;
++	}
++
+ 	/* tx free notify event from WA for band0 */
+ 	if (mtk_wed_device_active(wed) &&
+ 	    ((is_mt7996(&dev->mt76) && !mt7996_has_hwrro(dev)) ||
+@@ -827,7 +875,8 @@ int mt7996_dma_init(struct mt7996_dev *d
+ 	} else if (mt7996_band_valid(dev, MT_BAND1)) {
+ 		/* rx data queue for mt7992 band1 */
+ 		rx_base = MT_RXQ_RING_BASE(MT_RXQ_BAND1) + hif1_ofs;
+-		if (mtk_wed_device_active(wed) && mtk_wed_get_rx_capa(wed)) {
++		if (mtk_wed_device_active(wed) && mtk_wed_get_rx_capa(wed) &&
++		    !mt7996_wed_is_v3_1(dev)) {
+ 			dev->mt76.q_rx[MT_RXQ_BAND1].flags = MT_WED_Q_RX(1);
+ 			dev->mt76.q_rx[MT_RXQ_BAND1].wed = wed;
+ 		}
+@@ -873,7 +922,8 @@ int mt7996_dma_init(struct mt7996_dev *d
+ 		if (ret)
+ 			return ret;
+ 
+-		if (is_mt7992(&dev->mt76)) {
++		if (is_mt7992(&dev->mt76) ||
++		    (is_mt7990(&dev->mt76) && mt7996_wed_is_v3_1(dev))) {
+ 			dev->mt76.q_rx[MT_RXQ_RRO_BAND1].flags =
+ 				MT_WED_RRO_Q_DATA(1) | MT_QFLAG_WED_RRO_EN;
+ 			if (mtk_wed_device_active(wed) &&
+@@ -1066,7 +1116,8 @@ void mt7996_dma_reset(struct mt7996_dev
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+ 		if (mtk_wed_device_active(&dev->mt76.mmio.wed) && force &&
+ 		    (mt76_queue_is_wed_rro_ind(&dev->mt76.q_rx[i]) ||
+-		     mt76_queue_is_wed_rro_msdu_pg(&dev->mt76.q_rx[i])))
++		     mt76_queue_is_wed_rro_msdu_pg(&dev->mt76.q_rx[i]) ||
++		     mt76_queue_is_wed_rro_rxdmad_c(&dev->mt76.q_rx[i])))
+ 			continue;
+ 
+ 		mt76_queue_rx_reset(dev, i);
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2588,7 +2588,8 @@ mt7996_mac_restart(struct mt7996_dev *de
+ 		mt7996_rro_hw_init(dev);
+ 		mt76_for_each_q_rx(&dev->mt76, i) {
+ 			if (mt76_queue_is_wed_rro_ind(&dev->mt76.q_rx[i]) ||
+-			    mt76_queue_is_wed_rro_msdu_pg(&dev->mt76.q_rx[i]))
++			    mt76_queue_is_wed_rro_msdu_pg(&dev->mt76.q_rx[i]) ||
++			    mt76_queue_is_wed_rro_rxdmad_c(&dev->mt76.q_rx[i]))
+ 				mt76_queue_rx_reset(dev, i);
+ 		}
+ 
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -490,6 +490,51 @@ out:
+ 
+ 	return ret;
+ }
++
++/* drv_ops.token_size is the size of the host pool on WED v3.1, on older WED
++ * versions the whole pool goes back to the host once no flow is offloaded.
++ */
++static void mt7996_mmio_wed_offload_disable(struct mtk_wed_device *wed)
++{
++	struct mt76_dev *mdev = mt76_wed_to_dev(wed);
++
++	spin_lock_bh(&mdev->token_lock);
++	mdev->token_size = MT7996_TOKEN_SIZE;
++	spin_unlock_bh(&mdev->token_lock);
++}
++
++/* WED v3.1 (MT7987) differences. The rx path uses HW-RRO v3.1 on mt7992 and
++ * mt7990, and HW-RRO v3.0 on mt7996.
++ */
++static void mt7996_mmio_wed_v3_1_init(struct mt7996_dev *dev,
++				      struct mtk_wed_device *wed)
++{
++	wed->wlan.wpdma_tx1 = wed->wlan.phy_base + MT_TXQ_RING_BASE(1) +
++			      MT7996_TXQ_BAND1 * MT_RING_SIZE;
++
++	if (is_mt7996(&dev->mt76)) {
++		wed->wlan.hw_rro = MTK_WED_HWRRO_V3;
++		wed->wlan.rx_tbit[0] = ffs(MT_INT_RX_DONE_WED_RX_DATA_MT7996) - 1;
++	} else {
++		wed->wlan.hw_rro = MTK_WED_HWRRO_V3_1;
++		wed->wlan.rx_tbit[0] = ffs(MT_INT_RX_DONE_WED_RX_DATA) - 1;
++		wed->wlan.rro_3_1_rx_tbit = ffs(MT_INT_RX_DONE_RRO_RXDMAD_C) - 1;
++		wed->wlan.wpdma_rro_3_1_rx = wed->wlan.phy_base +
++					     MT_RXQ_RRO_AP_RING_BASE +
++					     MT7996_RXQ_RRO_RXDMAD_C * MT_RING_SIZE;
++	}
++
++	if (is_mt7990(&dev->mt76)) {
++		wed->wlan.txfree_tbit = ffs(MT_INT_RX_TXFREE_BAND0_MT7990) - 1;
++		wed->wlan.wpdma_txfree = wed->wlan.phy_base + MT_RXQ_RING_BASE(0) +
++					 MT7990_RXQ_TXFREE0 * MT_RING_SIZE;
++	}
++
++	/* the hardware allocates from the low tokens, see token_start below */
++	wed->wlan.nbuf = MT7996_WED_TOKEN_SIZE;
++	wed->wlan.token_start = 0;
++	wed->wlan.offload_disable = mt76_wed_offload_disable;
++}
+ #endif
+ 
+ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
+@@ -498,11 +543,23 @@ int mt7996_mmio_wed_init(struct mt7996_d
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 	struct pci_dev *pci_dev = pdev_ptr;
++	bool wed_v3_1;
+ 	u32 hif1_ofs;
++	int ret;
+ 
+ 	if (!wed_enable)
+ 		return 0;
+ 
++	wed_v3_1 = mtk_wed_device_get_hw_version() == MTK_WED_HW_V3_1;
++	if (wed_v3_1 && dev->hif2) {
++		/* MT7987 has a single WED and the second PCIe interface cannot
++		 * be served without one while the first one is using WED
++		 */
++		dev_warn(&pci_dev->dev,
++			 "WED v3.1 does not support dual PCIe, using the software path\n");
++		return 0;
++	}
++
+ 	hif1_ofs = dev->hif2 ? MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0) : 0;
+ 
+ 	if (hif2)
+@@ -547,7 +604,7 @@ int mt7996_mmio_wed_init(struct mt7996_d
+ 		wed->wlan.id = MT7996_DEVICE_ID_2;
+ 		wed->wlan.tx_tbit[0] = ffs(MT_INT_TX_DONE_BAND2) - 1;
+ 	} else {
+-		wed->wlan.hw_rro = true;
++		wed->wlan.hw_rro = MTK_WED_HWRRO_V3;
+ 		wed->wlan.wpdma_int = wed->wlan.phy_base + MT_INT_SOURCE_CSR;
+ 		wed->wlan.wpdma_mask = wed->wlan.phy_base + MT_INT_MASK_CSR;
+ 		wed->wlan.wpdma_tx = wed->wlan.phy_base + MT_TXQ_RING_BASE(0) +
+@@ -625,15 +682,29 @@ int mt7996_mmio_wed_init(struct mt7996_d
+ 	wed->wlan.init_rx_buf = mt76_wed_init_rx_buf;
+ 	wed->wlan.release_rx_buf = mt76_wed_release_rx_buf;
+ 	wed->wlan.offload_enable = mt76_wed_offload_enable;
+-	wed->wlan.offload_disable = mt76_wed_offload_disable;
++	wed->wlan.offload_disable = mt7996_mmio_wed_offload_disable;
+ 	wed->wlan.flow_prio = mt76_wed_flow_prio;
+ 	if (!hif2) {
+ 		wed->wlan.reset = mt7996_mmio_wed_reset;
+ 		wed->wlan.reset_complete = mt76_wed_reset_complete;
+ 	}
+ 
+-	if (mtk_wed_device_attach(wed))
++	if (wed_v3_1)
++		mt7996_mmio_wed_v3_1_init(dev, wed);
++
++	ret = mtk_wed_device_attach(wed);
++	if (ret) {
++		dev_warn(&pci_dev->dev,
++			 "WED attach failed (%d), using the software path\n",
++			 ret);
+ 		return 0;
++	}
++
++	if (wed_v3_1) {
++		/* keep the host tokens above the ones used by WED */
++		dev->mt76.token_start = wed->wlan.nbuf;
++		dev->mt76.token_size = dev->mt76.drv->token_size;
++	}
+ 
+ 	if (!hif2) {
+ 		dev->mt76.hwrro_mode = is_mt7996(&dev->mt76) ? MT76_HWRRO_V3
+@@ -855,7 +926,7 @@ struct mt7996_dev *mt7996_mmio_probe(str
+ 		.survey_flags = SURVEY_INFO_TIME_TX |
+ 				SURVEY_INFO_TIME_RX |
+ 				SURVEY_INFO_TIME_BSS_RX,
+-		.token_size = MT7996_TOKEN_SIZE,
++		.token_size = MT7996_SW_TOKEN_SIZE,
+ 		.tx_prepare_skb = mt7996_tx_prepare_skb,
+ 		.tx_complete_skb = mt76_connac_tx_complete_skb,
+ 		.rx_skb = mt7996_queue_rx_skb,
+@@ -877,6 +948,8 @@ struct mt7996_dev *mt7996_mmio_probe(str
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	dev = container_of(mdev, struct mt7996_dev, mt76);
++	/* the smaller host pool only applies once WED v3.1 has been attached */
++	mdev->token_size = MT7996_TOKEN_SIZE;
+ 
+ 	ret = mt7996_mmio_init(mdev, mem_base, device_id);
+ 	if (ret)
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -106,6 +106,9 @@
+ #define MT7996_EXT_EEPROM_BLOCK_SIZE	1024
+ #define MT7996_TOKEN_SIZE		16384
+ #define MT7996_HW_TOKEN_SIZE		8192
++/* WED v3.1: the hardware owns the low tokens, the host uses the ones above */
++#define MT7996_WED_TOKEN_SIZE		16384
++#define MT7996_SW_TOKEN_SIZE		15360
+ 
+ #define MT7996_CFEND_RATE_DEFAULT	0x49	/* OFDM 24M */
+ #define MT7996_CFEND_RATE_11B		0x03	/* 11B LP, 11M */
+@@ -206,6 +209,7 @@ enum mt7996_eeprom_mode {
+ #define MT7992_EFUSE_BASE_OFFS_ADIE1	0x1200
+ 
+ enum mt7996_txq_id {
++	MT7996_TXQ_WED_RX = 0, /* for mt7996 with WED v3.1 */
+ 	MT7996_TXQ_FWDL = 16,
+ 	MT7996_TXQ_MCU_WM,
+ 	MT7996_TXQ_BAND0,
+@@ -228,6 +232,7 @@ enum mt7996_rxq_id {
+ 	MT7996_RXQ_RRO_BAND2 = 6,
+ 	MT7996_RXQ_MSDU_PG_BAND0 = 10,
+ 	MT7996_RXQ_MSDU_PG_BAND1 = 11,
++	MT7996_RXQ_WED_RX_DATA = 11, /* for mt7992 and mt7990 with WED v3.1 */
+ 	MT7996_RXQ_MSDU_PG_BAND2 = 12,
+ 	MT7996_RXQ_TXFREE0 = 9,
+ 	MT7996_RXQ_TXFREE1 = 9,
+--- a/mt7996/regs.h
++++ b/mt7996/regs.h
+@@ -606,6 +606,7 @@ enum offs_rev {
+ #define MT_INT_RX_DONE_WA_MAIN			BIT(2)
+ #define MT_INT_RX_DONE_WA_EXT			BIT(3) /* for mt7992 */
+ #define MT_INT_RX_DONE_WA_TRI			BIT(3)
++#define MT_INT_RX_DONE_WED_RX_DATA_MT7996	BIT(4) /* WED v3.1 */
+ #define MT_INT_RX_TXFREE_MAIN			BIT(17)
+ #define MT_INT_RX_TXFREE_BAND1			BIT(15)
+ #define MT_INT_RX_TXFREE_TRI			BIT(15)
+@@ -623,6 +624,7 @@ enum offs_rev {
+ #define MT_INT_RX_DONE_RRO_RXDMAD_C		BIT(11)
+ #define MT_INT_RX_DONE_MSDU_PG_BAND0		BIT(18)
+ #define MT_INT_RX_DONE_MSDU_PG_BAND1		BIT(19)
++#define MT_INT_RX_DONE_WED_RX_DATA		BIT(19) /* mt7992/mt7990 with WED v3.1 */
+ #define MT_INT_RX_DONE_MSDU_PG_BAND2		BIT(23)
+ 
+ #define MT_INT_RX(q)				(dev->q_int_mask[__RXQ(q)])
+@@ -658,7 +660,8 @@ enum offs_rev {
+ 						 MT_INT_BAND0_RX_DONE |		\
+ 						 MT_INT_BAND1_RX_DONE |		\
+ 						 MT_INT_BAND2_RX_DONE |		\
+-						 MT_INT_RRO_RX_DONE)
++						 MT_INT_RRO_RX_DONE |		\
++						 MT_INT_RX(MT_RXQ_WED_RX_DATA))
+ 
+ #define MT_INT_TX_DONE_FWDL			BIT(26)
+ #define MT_INT_TX_DONE_MCU_WM			BIT(27)
+--- a/tx.c
++++ b/tx.c
+@@ -1132,7 +1132,8 @@ int mt76_token_consume(struct mt76_dev *
+ 
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	if (mtk_wed_device_active(&dev->mmio.wed) &&
+-	    token >= dev->mmio.wed.wlan.token_start)
++	    token >= dev->mmio.wed.wlan.token_start &&
++	    token < dev->mmio.wed.wlan.token_start + dev->mmio.wed.wlan.nbuf)
+ 		dev->wed_token_count++;
+ #endif
+ 
+@@ -1183,6 +1184,8 @@ mt76_token_release(struct mt76_dev *dev,
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 		if (mtk_wed_device_active(&dev->mmio.wed) &&
+ 		    token >= dev->mmio.wed.wlan.token_start &&
++		    token < dev->mmio.wed.wlan.token_start +
++			    dev->mmio.wed.wlan.nbuf &&
+ 		    --dev->wed_token_count == 0)
+ 			wake_up(&dev->tx_wait);
+ #endif
+--- a/wed.c
++++ b/wed.c
+@@ -106,7 +106,12 @@ int mt76_wed_offload_enable(struct mtk_w
+ 	struct mt76_dev *dev = mt76_wed_to_dev(wed);
+ 
+ 	spin_lock_bh(&dev->token_lock);
+-	dev->token_size = wed->wlan.token_start;
++	/* With a non-zero token_start the low token range has been reserved for
++	 * WED from the beginning. Otherwise WED borrows the upper part of the
++	 * host range when the first flow is offloaded.
++	 */
++	dev->token_size = dev->token_start ? dev->drv->token_size :
++					     wed->wlan.token_start;
+ 	spin_unlock_bh(&dev->token_lock);
+ 
+ 	return !wait_event_timeout(dev->tx_wait, !dev->wed_token_count, HZ);
+@@ -174,6 +179,17 @@ int mt76_wed_dma_setup(struct mt76_dev *
+ 		mt76_dma_rx_fill(dev, q, false);
+ 		mtk_wed_device_ind_rx_ring_setup(q->wed, q->regs);
+ 		break;
++	case MT76_WED_RRO_Q_RXDMAD_C:
++		/* RRO 3.1 rings can be handled by WED v3.1 only */
++		if (q->wed->version != MTK_WED_HW_V3_1) {
++			ret = -EINVAL;
++			break;
++		}
++
++		q->flags &= ~MT_QFLAG_WED;
++		mt76_dma_queue_reset(dev, q, true);
++		mtk_wed_device_rro_3_1_rx_ring_setup(q->wed, q->regs);
++		break;
+ 	default:
+ 		ret = -EINVAL;
+ 		break;

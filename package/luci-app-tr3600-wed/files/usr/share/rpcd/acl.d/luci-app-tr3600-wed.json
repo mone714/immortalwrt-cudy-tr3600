@@ -1,0 +1,16 @@
+{
+  "luci-app-tr3600-wed": {
+    "description": "TR3600 WED wireless offload",
+    "read": {
+      "ubus": { "file": [ "exec" ] },
+      "file": { "/usr/libexec/tr3600-wed status": [ "exec" ] }
+    },
+    "write": {
+      "ubus": { "file": [ "exec" ] },
+      "file": {
+        "/usr/libexec/tr3600-wed set 0": [ "exec" ],
+        "/usr/libexec/tr3600-wed set 1": [ "exec" ]
+      }
+    }
+  }
+}

@@ -1,0 +1,100 @@
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_tr3600-v1=y
+
+# Default LAN address, shared by the first-boot configuration and failsafe mode.
+CONFIG_IMAGEOPT=y
+CONFIG_PREINITOPT=y
+CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT=y
+CONFIG_TARGET_PREINIT_IP="192.168.10.1"
+CONFIG_TARGET_PREINIT_NETMASK="255.255.255.0"
+CONFIG_TARGET_PREINIT_BROADCAST="192.168.10.255"
+
+# No package server carries these feeds. Listing them in the image would make
+# every "apk upgrade" abort on an unavailable repository.
+# CONFIG_FEED_istore is not set
+# CONFIG_FEED_nas_luci is not set
+# CONFIG_FEED_nas_packages is not set
+# CONFIG_FEED_run_installer is not set
+# CONFIG_FEED_tr3600 is not set
+# CONFIG_FEED_video is not set
+
+# bridger needs a BPF compiler; use the host's clang instead of building LLVM.
+CONFIG_DEVEL=y
+CONFIG_BPF_TOOLCHAIN_HOST=y
+
+# What official ImmortalWrt release images (TR3000 and others) add on top of
+# the defaults of a source build.
+CONFIG_PACKAGE_autocore=y
+CONFIG_PACKAGE_block-mount=y
+CONFIG_PACKAGE_default-settings-chn=y
+CONFIG_PACKAGE_kmod-crypto-hw-safexcel=y
+CONFIG_PACKAGE_kmod-nf-nathelper=y
+CONFIG_PACKAGE_luci=y
+
+# Pages of the reference TR3000 firmware.
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_luci-app-diskman=y
+CONFIG_PACKAGE_luci-app-filemanager=y
+CONFIG_PACKAGE_luci-app-firewall=y
+CONFIG_PACKAGE_luci-app-package-manager=y
+CONFIG_PACKAGE_luci-app-run=y
+CONFIG_PACKAGE_luci-app-store=y
+CONFIG_PACKAGE_luci-app-ttyd=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+# iStore needs tar, whose default xz support is gated by this group.
+CONFIG_PACKAGE_xz-utils=y
+
+# TR3600 board pages: home page, cooling fan and USB modem.
+CONFIG_PACKAGE_luci-theme-fuckme=y
+CONFIG_PACKAGE_luci-app-tr3600-fan=y
+CONFIG_PACKAGE_luci-app-tr3600-home=y
+CONFIG_PACKAGE_luci-app-tr3600-usb=y
+
+# USB modems (ZTE F40 / F50 Pro and others), phone tethering and network cards.
+CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+CONFIG_PACKAGE_kmod-usb-net-ipheth=y
+CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+CONFIG_PACKAGE_kmod-usb-net-rndis=y
+CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+CONFIG_PACKAGE_umbim=y
+CONFIG_PACKAGE_uqmi=y
+CONFIG_PACKAGE_usb-modeswitch=y
+CONFIG_PACKAGE_usbmuxd=y
+CONFIG_PACKAGE_usbutils=y
+
+# >>> optional features, written by scripts/select_features.py
+# quickstart: 网络向导（网口配置、磁盘阵列、S.M.A.R.T.）
+CONFIG_PACKAGE_luci-app-quickstart=y
+CONFIG_PACKAGE_quickstart=y
+CONFIG_PACKAGE_kmod-md-raid0=y
+CONFIG_PACKAGE_kmod-md-raid1=y
+CONFIG_PACKAGE_kmod-md-raid10=y
+CONFIG_PACKAGE_kmod-md-raid456=y
+# openclash: OpenClash 代理（含 Meta 内核）
+CONFIG_PACKAGE_luci-app-openclash=y
+CONFIG_PACKAGE_tr3600-mihomo=y
+# acceleration: 网络加速（WED 无线硬件加速，实验性）
+# CONFIG_PACKAGE_luci-app-tr3600-wed is not set
+# tailscale: Tailscale 异地组网
+# CONFIG_PACKAGE_luci-app-tailscale-community is not set
+# CONFIG_PACKAGE_tailscale is not set
+# zerotier: ZeroTier 异地组网
+# CONFIG_PACKAGE_luci-app-zerotier is not set
+# CONFIG_PACKAGE_zerotier is not set
+# wireguard: WireGuard VPN
+# CONFIG_PACKAGE_luci-proto-wireguard is not set
+# CONFIG_PACKAGE_wireguard-tools is not set
+# CONFIG_PACKAGE_kmod-wireguard is not set
+# adguardhome: AdGuard Home 去广告
+# CONFIG_PACKAGE_luci-app-adguardhome is not set
+# CONFIG_PACKAGE_adguardhome is not set
+# samba: Samba 文件共享
+# CONFIG_PACKAGE_luci-app-samba4 is not set
+# CONFIG_PACKAGE_samba4-server is not set
+# https_dns_proxy: HTTPS DNS 代理
+# CONFIG_PACKAGE_luci-app-https-dns-proxy is not set
+# CONFIG_PACKAGE_https-dns-proxy is not set
+# <<< optional features

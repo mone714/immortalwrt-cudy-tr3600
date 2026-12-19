@@ -1,0 +1,2 @@
+# Cards found while the system starts are left to /etc/init.d/tr3600-usb.
+[ "$ACTION" = add ] && [ -e /var/run/tr3600-usb.ready ] && /usr/libexec/rpcd/tr3600.usb auto "$INTERFACE"

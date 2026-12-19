@@ -1,0 +1,28 @@
+{
+	"luci-app-fuckme-config": {
+		"description": "Grant UCI access for luci-app-fuckme-config",
+		"read": {
+			"file": {
+				"/www/luci-static/fuckme/background/*": [ "list" ]
+			},
+			"ubus": {
+				"luci.fuckme": [ "avail" ],
+				"luci.fuckme_appearance": [ "get" ],
+				"luci.fuckme_branding": [ "get" ]
+			},
+			"uci": [ "fuckme" ]
+		},
+		"write": {
+			"file": {
+				"/tmp/fuckme_background.tmp": [ "write" ],
+				"/tmp/fuckme_branding_*.png": [ "write" ]
+			},
+			"ubus": {
+				"luci.fuckme": [ "remove", "rename" ],
+				"luci.fuckme_appearance": [ "set" ],
+				"luci.fuckme_branding": [ "set", "reset" ]
+			},
+			"uci": [ "fuckme" ]
+		}
+	}
+}

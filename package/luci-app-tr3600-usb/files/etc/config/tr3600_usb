@@ -1,0 +1,2 @@
+config failover 'failover'
+	option enabled '1'

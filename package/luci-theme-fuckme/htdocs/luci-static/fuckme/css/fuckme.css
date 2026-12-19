@@ -1,0 +1,518 @@
+/* One look for every page, matching the TR3600 home page. Loaded after the base sheets:
+ * mostly its own variables, plus the few shapes they do not reach.
+ * The look follows the MaoFan theme (https://github.com/huladabang/luci-theme-maofan, Apache-2.0). */
+:root {
+  --accent: #128ea3;
+  --accent-text-color: #0f7c8f;
+  --accent-tint: #e6f6fa;
+  --ok: #25a25a;
+  --ok-tint: #e7f8ee;
+  --ok-line: #b5e6c8;
+  --ok-text: #197d42;
+  --fill: var(--primary);
+  --plugin-primary: var(--primary);
+  --tint: #f1f3f6;
+  --tint-hover: #e6eaf0;
+  --tint-text: var(--text-strong);
+  --quiet: #ffffff;
+  --quiet-hover: #f6f8fa;
+  --line: #e6eaf0;
+  --line-strong: #d5dbe4;
+  --switch-off: #c6cdd8;
+  --card-shadow: 0 2px 10px rgb(15 23 42 / .04), 0 1px 2px rgb(15 23 42 / .03);
+  --red-tint: #ffebec;
+  --red-hover: #ffdcde;
+  --red-line: #f6c9cc;
+  --red-text: #c0242c;
+  --amber-tint: #fff5d6;
+  --amber-line: #f0dca0;
+  --amber-text: #7d5500;
+  --background-color: #f4f6f9;
+  --text-strong: #1f2328;
+  --text-color: #3a424c;
+  --muted-text: #626c78;
+  --placeholder-color: #78818d;
+  --menu-color: #57606a;
+  --main-menu-color: #1f2328;
+  --sidebar-brand-color: #1f2328;
+  --header-bg: transparent;
+  --header-color: var(--text-strong);
+  --surface-muted: #f6f8fa;
+  --surface-inset: #f4f6f9;
+  --surface-active: #eef1f5;
+  --surface-contrast: #eef1f5;
+  --row-color: transparent;
+  --row-alt: transparent;
+  --zone-positive-rgb: 190, 230, 205;
+  --zone-negative-rgb: 246, 205, 201;
+  --zone-neutral-rgb: 226, 230, 236;
+  --segment: #f6f8fa;
+  --segment-active: var(--fill);
+  --segment-text: var(--accent-text);
+  --border-color: #dfe4eb;
+  --border-subtle: #e6eaf0;
+  --border-muted: #e6eaf0;
+  --separator-color: #e6eaf0;
+  --link-color: var(--accent-text-color);
+  --help-text: var(--link-color);
+  --plugin-text-muted: #626c78;
+  --focus-ring: var(--accent);
+  --control-focus: var(--accent);
+  --success: #197d42;
+  --success-bg: #197d42;
+  --info: #128ea3;
+  --danger: #d93036;
+  --progress-bg: #eef1f5;
+  --progress-fill: var(--accent);
+  --dropdown-selected-bg: #eef1f5;
+  --badge-bg: #f1f3f6;
+  --iface-bg: #f6f8fa;
+  --section-shadow: var(--card-shadow);
+  --control-focus-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  --button-hover-shadow: none;
+  --font-family-sans-serif: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --radius-control: .5625rem;
+  --radius-menu: .625rem;
+  --radius-panel: .75rem;
+  --radius-card: 1rem;
+  --radius-dialog: 1.25rem;
+}
+
+:root[data-fuckme-mode="dark"] {
+  --accent: #22a3b8;
+  --accent-text-color: #58d0e3;
+  --accent-tint: #1d3a41;
+  --ok: #2fae66;
+  --ok-tint: #1f3a2b;
+  --ok-line: #2f6145;
+  --ok-text: #5fdc95;
+  /* the dark shade the base sheets derives from the theme colour is made for links; as a surface it is too bright */
+  --fill: color-mix(in srgb, var(--primary) 30%, #2a2f38);
+  --plugin-primary: #1a8ca1;
+  --accent-text: #f4f6f9;
+  --tint: #2a2f37;
+  --tint-hover: #343a44;
+  --quiet: #252931;
+  --quiet-hover: #2e333c;
+  --line: #2c313b;
+  --line-strong: #3d4451;
+  --switch-off: #4a5261;
+  --card-shadow: 0 2px 12px rgb(0 0 0 / .28);
+  --red-tint: #41262a;
+  --red-hover: #523036;
+  --red-line: #6a3a40;
+  --red-text: #ff9a9f;
+  --amber-tint: #37301f;
+  --amber-line: #54472a;
+  --amber-text: #f0c478;
+  --background-color: #141619;
+  --text-strong: #eef1f5;
+  --text-color: #cdd3dc;
+  --muted-text: #98a2b3;
+  --placeholder-color: #8a94a5;
+  --menu-color: #a9b2c0;
+  --main-menu-color: #eef1f5;
+  --sidebar-brand-color: #eef1f5;
+  --surface-color: #1d2025;
+  --surface-raised: #1d2025;
+  --surface-panel: #1d2025;
+  --surface-muted: #252931;
+  --surface-inset: #191b1f;
+  --surface-active: #2e333c;
+  --surface-contrast: #252931;
+  --row-color: transparent;
+  --row-alt: transparent;
+  --zone-positive-rgb: 44, 92, 65;
+  --zone-negative-rgb: 110, 54, 55;
+  --zone-neutral-rgb: 72, 78, 92;
+  --segment: #252931;
+  --border-color: #343a45;
+  --control-border: #454c59;
+  --border-subtle: #2c313b;
+  --border-muted: #2c313b;
+  --separator-color: #2c313b;
+  --table-border: thin solid var(--border-subtle);
+  --input-bg: #191b1f;
+  --plugin-text-muted: #98a2b3;
+  --success: #5fdc95;
+  --success-bg: #1f7a4a;
+  --info: #22a3b8;
+  --danger: #ff858b;
+  --progress-bg: #2c313b;
+  --progress-fill: var(--accent);
+  --dropdown-selected-bg: #2e333c;
+  --badge-bg: #252931;
+  --iface-bg: #252931;
+  --iface-border: 0;
+  --iface-body-bg: transparent;
+  --header-bg: transparent;
+  --header-color: var(--text-strong);
+  --link-color: var(--accent-text-color);
+  --help-text: var(--link-color);
+  --focus-ring: var(--accent);
+  --control-focus: var(--accent);
+  --control-focus-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  --section-shadow: var(--card-shadow);
+  --button-hover-shadow: none;
+}
+
+/* The same when the theme follows the system. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-fuckme-mode="light"]):not([data-fuckme-mode="dark"]) {
+    --accent: #22a3b8;
+    --accent-text-color: #58d0e3;
+    --accent-tint: #1d3a41;
+    --ok: #2fae66;
+    --ok-tint: #1f3a2b;
+    --ok-line: #2f6145;
+    --ok-text: #5fdc95;
+    /* the dark shade the base sheets derives from the theme colour is made for links; as a surface it is too bright */
+    --fill: color-mix(in srgb, var(--primary) 30%, #2a2f38);
+    --plugin-primary: #1a8ca1;
+    --accent-text: #f4f6f9;
+    --tint: #2a2f37;
+    --tint-hover: #343a44;
+    --quiet: #252931;
+    --quiet-hover: #2e333c;
+    --line: #2c313b;
+    --line-strong: #3d4451;
+    --switch-off: #4a5261;
+    --card-shadow: 0 2px 12px rgb(0 0 0 / .28);
+    --red-tint: #41262a;
+    --red-hover: #523036;
+    --red-line: #6a3a40;
+    --red-text: #ff9a9f;
+    --amber-tint: #37301f;
+    --amber-line: #54472a;
+    --amber-text: #f0c478;
+    --background-color: #141619;
+    --text-strong: #eef1f5;
+    --text-color: #cdd3dc;
+    --muted-text: #98a2b3;
+    --placeholder-color: #8a94a5;
+    --menu-color: #a9b2c0;
+    --main-menu-color: #eef1f5;
+    --sidebar-brand-color: #eef1f5;
+    --surface-color: #1d2025;
+    --surface-raised: #1d2025;
+    --surface-panel: #1d2025;
+    --surface-muted: #252931;
+    --surface-inset: #191b1f;
+    --surface-active: #2e333c;
+    --surface-contrast: #252931;
+    --row-color: transparent;
+    --row-alt: transparent;
+    --zone-positive-rgb: 44, 92, 65;
+    --zone-negative-rgb: 110, 54, 55;
+    --zone-neutral-rgb: 72, 78, 92;
+    --segment: #252931;
+    --border-color: #343a45;
+    --control-border: #454c59;
+    --border-subtle: #2c313b;
+    --border-muted: #2c313b;
+    --separator-color: #2c313b;
+    --table-border: thin solid var(--border-subtle);
+    --input-bg: #191b1f;
+    --plugin-text-muted: #98a2b3;
+    --success: #5fdc95;
+    --success-bg: #1f7a4a;
+    --info: #22a3b8;
+    --danger: #ff858b;
+    --progress-bg: #2c313b;
+    --progress-fill: var(--accent);
+    --dropdown-selected-bg: #2e333c;
+    --badge-bg: #252931;
+    --iface-bg: #252931;
+    --iface-border: 0;
+    --iface-body-bg: transparent;
+    --header-bg: transparent;
+    --header-color: var(--text-strong);
+    --link-color: var(--accent-text-color);
+    --help-text: var(--link-color);
+    --focus-ring: var(--accent);
+    --control-focus: var(--accent);
+    --control-focus-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+    --section-shadow: var(--card-shadow);
+    --button-hover-shadow: none;
+  }
+}
+
+/* Frame: a plain sidebar with a solid current entry, no coloured band on top. */
+.main-left {
+  --menu-icon-system: currentColor;
+  --menu-icon-services: currentColor;
+  --menu-icon-network: currentColor;
+  --sidebar-width: 14.25rem;
+  display: flex;
+  flex-direction: column;
+  box-shadow: none;
+  border-inline-end: 1px solid var(--line);
+}
+.main-left .sidenav-header { flex: none; margin: 0 .875rem; padding: 1.75rem 0 1.375rem; border-bottom: 1px solid var(--line); }
+.main-left .sidenav-header .brand { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 800 1.375rem/1.2 var(--font-family-sans-serif); letter-spacing: -.035em; }
+.main-left > .nav { flex: none; margin: .75rem .375rem 1rem; }
+.main-left .nav > li { margin-block: .1875rem; }
+.main-left .nav > li > :is(a, button):first-child { margin-block: 0; padding-block: .625rem; font-size: .875rem; font-weight: 500; line-height: 1.45; color: var(--main-menu-color); }
+.main-left .nav > li > :is(a, button):first-child .menu-icon { width: 1.125rem; height: 1.125rem; margin-top: -.5625rem; color: currentColor !important; opacity: .85; }
+.main-left .nav > li > :is(a, button):first-child:hover { color: var(--main-menu-color); background: var(--surface-muted); }
+.main-left .nav > li > a:first-child.active { color: var(--accent-text); background: var(--fill); font-weight: 600; box-shadow: 0 2px 8px rgb(15 23 42 / .14); }
+.main-left .nav > li > a:first-child.active .menu-icon { opacity: 1; }
+/* An open group is only tinted: the current page below it carries the mark. */
+.main-left .nav > li > button:first-child.active { color: var(--main-menu-color); background: var(--surface-muted); font-weight: 600; }
+.main-left .nav > li > :is(a, button):first-child.menu::after { color: var(--muted-text); }
+.main-left .nav li.slide .slide-menu { margin: .25rem .5rem .5rem 1.375rem; padding: 0 0 0 .625rem; border-inline-start: 1px solid var(--line); }
+.main-left .nav li.slide .slide-menu li a { padding: .4375rem .6875rem; border-radius: .5rem; font-size: .8125rem; }
+.main-left .nav li.slide .slide-menu li::after, .main-left .nav li.slide .slide-menu .active::after { display: none; }
+.main-left .nav li.slide .slide-menu li a:hover { color: var(--text-strong); background: var(--surface-muted); }
+.main-left .nav li.slide .slide-menu li.active a { color: var(--accent-text-color); background: var(--surface-muted); font-weight: 600; }
+
+/* Light, dark or the system's choice: a pill at the foot of the sidebar. Entries reached by keyboard stop above it. */
+.main-left { scroll-padding-bottom: 5.5rem; }
+.sidebar-foot { order: 1; position: sticky; z-index: 1; bottom: 0; flex: none; margin: auto .875rem 0; padding: .875rem 0 1rem; border-top: 1px solid var(--line); background: var(--surface-raised); }
+#fuckme-appearance { width: fit-content; }
+#fuckme-appearance .fuckme-appearance-trigger { display: none; }
+#fuckme-appearance .fuckme-appearance-panel { position: static; display: flex; gap: .125rem; width: auto; max-width: none; padding: .1875rem; overflow: visible; border-color: var(--line); border-radius: var(--radius-pill); background: var(--segment); box-shadow: none; }
+#fuckme-appearance .fuckme-appearance-panel .fuckme-appearance-option { justify-content: center; width: 2.25rem; min-height: 1.75rem; margin: 0; padding: 0; border-radius: var(--radius-pill); color: var(--muted-text); }
+#fuckme-appearance .fuckme-appearance-panel .fuckme-appearance-option + .fuckme-appearance-option { margin: 0; }
+#fuckme-appearance .fuckme-appearance-option::after { display: none; }
+#fuckme-appearance .fuckme-appearance-option :is(span, input) { position: absolute; width: 1px !important; height: 1px !important; margin: 0; padding: 0; overflow: hidden; clip-path: inset(50%); border: 0; white-space: nowrap; }
+#fuckme-appearance .fuckme-appearance-panel .fuckme-appearance-option:has(:checked) { color: var(--accent-text); background: var(--fill); box-shadow: 0 1px 4px rgb(15 23 42 / .2); }
+#fuckme-appearance .fuckme-appearance-panel p { position: absolute; inset: auto 0 100%; margin: 0; }
+@media (pointer: coarse) {
+  #fuckme-appearance .fuckme-appearance-panel .fuckme-appearance-option { width: 2.75rem; min-height: 2.5rem; }
+}
+
+/* Nothing is left of the header on a desktop but its buttons, beside the page title. */
+.main-right > header { --header-bg: transparent; }
+.main-right > header::after { display: none; }
+header .status span, header .status span[data-style] {
+  padding: .25rem .6875rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--muted-text);
+  background-color: var(--surface-color);
+  box-shadow: none;
+  font-size: .75rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+header .status span[data-indicator][data-style="active"] { color: var(--ok-text); background-color: var(--ok-tint); border-color: var(--ok-line); }
+header .status span[data-indicator="uci-changes"] { color: var(--amber-text); background-color: var(--amber-tint); border-color: var(--amber-line); }
+@media not all and (max-width: 768px) {
+  .main-right > header { position: absolute; z-index: 60; inset-inline-end: 0; width: auto; }
+  .main-right { position: relative; --page-gutter: 1.75rem; }
+  .main-right > header .fill { padding: 0; }
+  .main-right > header .fill .container { min-height: 0; padding-top: 1.5rem; }
+  .main-right > header .flex1 { display: none !important; }
+  .main-right > header .status { min-height: 2.25rem; }
+  .main-right > #maincontent > .container { margin-top: 1.5rem; }
+  /* Leave the corner to the buttons. */
+  #maincontent > .container > .alert-message:first-child { margin-top: 2.75rem; }
+  #maincontent > .container > #tabmenu .tabs:first-child { max-width: calc(100% - 13rem); }
+}
+@media screen and (max-width: 768px) {
+  .main-right > header { position: sticky; top: 0; z-index: 60; background: var(--surface-color); border-bottom: 1px solid var(--line); }
+  .main-right > header .fill .container .flex1 .brand { font: 800 1.25rem/1.4 var(--font-family-sans-serif); letter-spacing: -.035em; }
+  .main-right > header .fill .container .flex1 .showSide { order: 1; margin-inline-start: auto; }
+  .main-right > #maincontent > .container { margin-top: 1rem; }
+  .main-left .sidenav-header { width: auto !important; }
+  .main-left .sidenav-header .brand { padding-inline: .875rem 2.75rem; text-align: start; }
+  .main-left > .nav { width: auto !important; min-width: 13.5rem; }
+  .main-left:not(.active) { border: 0; }
+}
+.main-right footer, .main-right footer a { color: var(--muted-text) !important; }
+.main-right footer { padding-inline: var(--page-gutter); font-size: .75rem; }
+#maincontent .cbi-section .cbi-title .label[data-indicator="poll-status"] { color: var(--muted-text) !important; }
+
+/* Page title: plain text on the page; cards keep their own small headings. */
+#maincontent h2:not(.modal h2, .cbi-section h2) { min-height: 2.25rem; margin: 0; padding: 0; background: none; box-shadow: none; border-radius: 0; font-size: 1.25rem; font-weight: 700; line-height: 2.25rem; letter-spacing: -.02em; }
+#maincontent .cbi-map-descr { padding: 0; color: var(--muted-text); }
+.cbi-section, [data-tab-title], .cbi-section-node-tabbed { outline: 1px solid var(--line); outline-offset: -1px; }
+:is(.cbi-section, .modal) :is(.cbi-section, [data-tab-title], .cbi-section-node-tabbed) { outline: 0; box-shadow: none; }
+.cbi-section > h3:first-child, .panel-title, [data-tab-title] > h3:first-child { font-size: 1rem; font-weight: 600; background-color: transparent; }
+.cbi-section > h4, .cbi-section h4 { font-weight: 600; }
+
+/* Tabs: a segmented control. */
+.tabs, .cbi-tabmenu {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  gap: .25rem;
+  padding: .25rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background-color: var(--surface-color);
+  box-shadow: none;
+  scrollbar-width: none;
+}
+.tabs li, .cbi-tabmenu li { display: flex; padding: 0; border: 0; border-radius: .5rem; background: none; }
+.tabs li a, .cbi-tabmenu li a { padding: .4375rem .875rem; color: var(--muted-text); font-size: .8125rem; font-weight: 500; }
+.cbi-section .cbi-tabmenu { background-color: var(--segment); }
+.tabs li[class~="active"], .cbi-tabmenu li[class~="cbi-tab"] { border: 0; background-color: var(--segment-active); box-shadow: 0 1px 4px rgb(15 23 42 / .16); }
+.tabs li[class~="active"] a, .cbi-tabmenu li[class~="cbi-tab"] a { color: var(--segment-text); font-weight: 600; }
+@media (hover: hover) {
+  .tabs > li:not(.active):hover, .cbi-tabmenu > li:not(.cbi-tab):hover { background-color: var(--quiet-hover); }
+}
+.cbi-tabmenu { margin-block-end: .75rem; }
+.cbi-section > .cbi-tabmenu, .cbi-section > * > .cbi-tabmenu, .cbi-section-node > .cbi-tabmenu { margin: .25rem var(--section-inset) .5rem; max-width: calc(100% - 2 * var(--section-inset)); }
+.cbi-section-node-tabbed, [data-tab-title] { border-radius: var(--radius-card); }
+
+/* Tables: hairlines instead of stripes, quiet headings. */
+table, .table { font-size: .8125rem; }
+.th, th, .table .table-titles th, .tr.table-titles > .th, .tr.cbi-section-table-titles > .th { background-color: var(--surface-muted) !important; color: var(--muted-text); font-weight: 600; font-size: .75rem; }
+.td, .th, td, th, .tr > .td.cbi-value-field, .tr > .th.cbi-section-table-cell { padding: .625rem .5rem; text-align: start; }
+.cbi-section-table-row, .cbi-section-table-row > .td > :is(div, span):not([class]) { text-align: start !important; }
+@media screen and (min-width: 1153px) {
+.table > .tr > :is(.td, .th):first-child, .table > :is(.thead, .tbody, thead, tbody) > .tr > :is(.td, .th):first-child { padding-inline-start: var(--section-inset); }
+.table > .tr > :is(.td, .th):last-child, .table > :is(.thead, .tbody, thead, tbody) > .tr > :is(.td, .th):last-child { padding-inline-end: var(--section-inset); }
+}
+@media screen and (max-width: 1152px) {
+  /* Rows become stacked blocks here: a line between them, no shadow. */
+  .tr.cbi-section-table-row { margin: 0; padding-block: .5rem; border: 0; border-radius: 0; box-shadow: none; }
+  .tr.cbi-section-table-row + .tr.cbi-section-table-row { border-top: 1px solid var(--border-subtle); }
+}
+.tr.placeholder > .td em { font-style: normal; color: var(--muted-text); }
+.tr.table-titles, .tr.cbi-section-table-titles, .tr.cbi-section-table-descr { background: transparent !important; }
+.cbi-rowstyle-1, .cbi-rowstyle-2, .cbi-section-table-row { background-color: transparent !important; }
+@media (hover: hover) {
+  .table > .tr:not(.table-titles, .cbi-section-table-titles, .placeholder):hover > .td { background-color: var(--surface-muted); }
+}
+
+/* Buttons: one solid action per page, the others tinted. */
+.btn, .cbi-button, input:where([type="button"], [type="submit"], [type="reset"]) { font-weight: 500 !important; border: 1px solid var(--line) !important; border-radius: var(--radius-control); }
+.btn, .cbi-button:where(:not(.cbi-dropdown)), .cbi-button-neutral, .alert-message [class="btn"], .modal div[class="btn"], .cbi-button-find, .cbi-button[name="zero"], .cbi-button[name="restart"],
+.cbi-button-reset, .btn[value="Dismiss"], .cbi-button[value="Reset"], .cbi-button[onclick="handleReset(event)"], .cbi-button[onclick^="iface_reconnect"], .cbi-button-neutral[value="Restart"] {
+  color: var(--text-strong);
+  background-color: var(--quiet);
+}
+.cbi-button-up, .cbi-button-down { background-color: var(--quiet); }
+[data-page="admin-network-diagnostics"] .tr .cbi-dropdown .open { color: var(--text-strong); }
+.cbi-button-add, .cbi-button-edit, .cbi-section-actions .cbi-button-edit, .cbi-button-link, .cbi-button-action, .cbi-button-reload, .cbi-button-save, .cbi-page-actions .cbi-button-save, .cbi-page-actions .cbi-button-apply + .cbi-button-save, .cbi-button-download {
+  color: var(--text-strong) !important;
+  background-color: var(--quiet);
+}
+.btn.primary, .cbi-button-apply, .cbi-page-actions .cbi-button-apply, .cbi-button-positive, .cbi-button-success {
+  color: var(--accent-text) !important;
+  background-color: var(--fill);
+  border-color: transparent !important;
+  box-shadow: 0 2px 6px rgb(15 23 42 / .14);
+}
+.btn.danger, .btn.btn-danger, .cbi-button-remove, .cbi-section-remove > .cbi-button, .cbi-button-negative, .cbi-button[value="Stop"], .cbi-button[value="Kill"], .cbi-button[onclick="reboot(this)"] {
+  color: var(--red-text) !important;
+  background-color: var(--red-tint) !important;
+  border-color: var(--red-line) !important;
+}
+@media (hover: hover) {
+  .btn:hover, .cbi-button:where(:not(.cbi-dropdown)):hover, .cbi-button-reset:hover, .cbi-button-neutral:hover { background-color: var(--quiet-hover); border-color: var(--line-strong) !important; }
+  :is(.cbi-button-add, .cbi-button-edit, .cbi-button-link, .cbi-button-action, .cbi-button-reload, .cbi-button-download):hover, .cbi-page-actions .cbi-button-save:hover, .cbi-button-save:hover { background-color: var(--quiet-hover); border-color: var(--line-strong) !important; }
+  :is(.btn.primary, .cbi-button-apply, .cbi-button-positive, .cbi-button-success):hover { background-color: color-mix(in srgb, var(--fill) 84%, #000) !important; }
+  :is(.btn.danger, .cbi-button-remove, .cbi-button-negative):hover, .cbi-section-remove > .cbi-button:hover { background-color: var(--red-hover) !important; }
+}
+/* Yes or no on its own row: a switch. Lists and tables keep the box. */
+input[type="checkbox"] { border-color: var(--line-strong); background-color: var(--surface-color); }
+input[type="checkbox"]:checked { border-color: var(--fill); background-color: var(--fill); }
+.cbi-value-field > .cbi-checkbox > input[type="checkbox"] {
+  flex: none;
+  width: 2.375rem !important;
+  height: 1.375rem !important;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: radial-gradient(circle at center, #fff 0 .46875rem, transparent .5rem) left .1875rem center / 1rem 100% no-repeat var(--switch-off) !important;
+  transition: background-position .18s ease, background-color .18s ease;
+}
+.cbi-value-field > .cbi-checkbox > input[type="checkbox"]:checked { background-color: var(--ok) !important; background-position: right .1875rem center !important; }
+.cbi-value-field > .cbi-checkbox > input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cbi-value-field > .cbi-checkbox > input[type="checkbox"]:disabled { opacity: .5; }
+
+/* Rebooting cuts everyone off, so it stays loud. */
+[data-page="admin-system-reboot"] .cbi-button.cbi-button-action.important { color: #fff !important; background-color: #c2383f !important; border-color: transparent !important; }
+.cbi-dynlist > .add-item .cbi-button-add { color: var(--tint-text); background-color: var(--tint); border-color: var(--control-border) !important; }
+
+/* Notices: a tint and dark text. */
+.alert-message:not(.modal) { color: var(--amber-text); background-color: var(--amber-tint) !important; border: 1px solid var(--amber-line); box-shadow: none; font-weight: 400; }
+.alert-message:not(.modal) h4 { padding: 0 !important; color: inherit; background: none; font-weight: 600; }
+.alert-message:not(.modal).error, .alert-message:not(.modal).danger { color: var(--red-text); background-color: var(--red-tint) !important; border-color: var(--red-line); }
+.alert-message:not(.modal):is(.info, .notice) { color: var(--text-strong); background-color: var(--accent-tint) !important; border-color: transparent; }
+.alert-message:not(.modal).success { color: var(--ok-text); background-color: var(--ok-tint) !important; border-color: var(--ok-line); }
+#maincontent .container > .alert-message { padding: .75rem 1rem; }
+/* Title and text on the left, the action beside them. */
+#maincontent .container > .alert-message:has(> .right) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .125rem 1rem; }
+#maincontent .container > .alert-message:has(> .right) > * { margin: 0; grid-column: 1; }
+#maincontent .container > .alert-message:has(> .right) > .right { grid-column: 2; grid-row: 1 / 3; }
+#maincontent .container > .alert-message:has(> .right) .btn { background-color: var(--surface-color); }
+
+/* Interfaces and firewall zones keep their colour as a soft fill. */
+.zonebadge, .ifacebadge { border-radius: .4375rem; }
+.ifacebox { border-radius: var(--radius-panel); }
+.ifacebox-head { font-weight: 500; }
+
+/* On the page background a tint is too faint to read as a button. */
+.cbi-page-actions :is(.cbi-button-save, .cbi-button-reset, .cbi-button-neutral, .btn):not(.cbi-button-apply, .cbi-button-positive, .cbi-dropdown) { background-color: var(--surface-color) !important; }
+.cbi-page-actions :is(.cbi-button-save, .cbi-button-reset, .cbi-button-neutral, .btn):not(.cbi-button-apply, .cbi-button-positive, .cbi-dropdown):hover { background-color: var(--tint) !important; }
+@media screen and (max-width: 600px) {
+  #maincontent .container > .alert-message:has(> .right) { grid-template-columns: minmax(0, 1fr); }
+  #maincontent .container > .alert-message:has(> .right) > .right { grid-column: 1; grid-row: auto; margin-top: .5rem; text-align: start; }
+}
+
+/* Colours these plugins hard-code for a light page. OpenClash uses one colour for both fills and text. */
+[data-page^="admin-services-openclash"] { --primary: var(--plugin-primary); }
+#app #page .title, #app #page .desc { color: var(--text-strong) !important; }
+[data-page^="admin-services-openclash"] .quick-actions-buttons .dashboard-btn { color: var(--tint-text) !important; background: var(--tint) !important; border-color: transparent !important; }
+[data-page^="admin-services-openclash"] .quick-actions-buttons .dashboard-btn:hover { background: var(--tint-hover) !important; }
+
+/* RAID, S.M.A.R.T. and port pages of the setup wizard: cards and spacing like everywhere else. */
+#app #page { color: var(--text-color); }
+#app #page > h2, #app #page > .tabs { margin-bottom: 1rem; }
+#app #page > .cbi-map-descr { margin: 0 0 1rem; color: var(--text-color); }
+#app #page > .cbi-map-descr p[style*="color"] { color: var(--red-text) !important; }
+#app #page > .cbi-section { margin-bottom: 1rem; }
+#app #page .btns { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
+#app #page .table-wrapper { min-width: 100%; border-radius: var(--radius-panel); background: var(--surface-color); }
+#app #page .table-wrapper .table-header { border-bottom: 1px solid var(--border-subtle); background: none; }
+#app #page .table-wrapper .table-header .app-container_status-label_bg { margin: 0; width: 100%; min-width: 0; height: auto; min-height: 4rem; padding: 0; background: none; color: var(--text-color); }
+#app #page .table-wrapper .table-header .app-container_status-label_text { min-width: 0; overflow-wrap: anywhere; }
+#app #page .table-wrapper .table-row { border-color: var(--border-subtle); }
+#app #page .table-wrapper .table-row:last-child { border-bottom: 0; }
+#app #page .table-wrapper .table-row:hover { background: var(--surface-muted); }
+#app #page .table-wrapper .icon { width: 2.25rem; }
+#app #page .table-wrapper .icon path { fill: var(--accent); }
+
+/* The file manager brings its own black, white and pure colours. */
+#file-manager-container#file-manager-container {
+  --light-bg: var(--surface-color); --light-bg-semi: var(--surface-color); --light-bg-semi2: var(--surface-muted); --light-color: var(--text-strong); --light-border: var(--border-color);
+  --dark-bg: var(--surface-color); --dark-bg-semi: var(--surface-color); --dark-bg-semi2: var(--surface-muted); --dark-color: var(--text-strong); --dark-border: var(--border-color);
+  background: none;
+}
+#file-manager-container#file-manager-container .edit-button { color: var(--tint-text); }
+#file-manager-container#file-manager-container .delete-button { color: var(--red-text); }
+#file-manager-container#file-manager-container .duplicate-button { color: var(--amber-text); }
+#file-manager-container#file-manager-container .download-button { color: var(--link-color); }
+#file-manager-container#file-manager-container .sort-button { color: var(--text-strong); background: var(--quiet); border: 0; }
+/* It also paints the whole page white and marks every tab as the current one. */
+.main .main-right > #maincontent { background-color: transparent; }
+#file-manager-container#file-manager-container .cbi-tabmenu { margin: .75rem 0 1rem !important; padding: .25rem !important; background: var(--segment) !important; }
+#file-manager-container#file-manager-container .cbi-tabmenu > li { margin: 0; box-shadow: none; }
+#file-manager-container#file-manager-container .cbi-tabmenu > li > a { padding: .5rem .875rem; border: 0; color: var(--muted-text); background: none; font-weight: 400; }
+#file-manager-container#file-manager-container .cbi-tabmenu > .cbi-tab-active { background: var(--segment-active) !important; box-shadow: 0 1px 4px rgb(15 23 42 / .16); }
+#file-manager-container#file-manager-container .cbi-tabmenu > .cbi-tab-active > a { color: var(--segment-text); font-weight: 600; }
+
+/* Sign-in: one frosted card in the middle of the picture. */
+.login-page[data-login-style="centered"] .login-container {
+  width: 24.5rem;
+  border: 1px solid color-mix(in srgb, var(--surface-color) 78%, transparent);
+  border-radius: 1.375rem;
+  background-color: color-mix(in srgb, var(--surface-color) 82%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(155%);
+  backdrop-filter: blur(24px) saturate(155%);
+  box-shadow: 0 24px 64px rgb(15 23 42 / .16), 0 2px 10px rgb(15 23 42 / .06);
+}
+.login-page[data-login-style="centered"] .brand { justify-content: flex-start; padding: 1.875rem var(--login-inset) 1.5rem; }
+.login-page[data-login-style="centered"] .brand .icon[src$="/img/fuckme.svg"] { display: none; }
+.login-page .login-form .brand .brand-text { color: var(--text-strong); font: 800 1.625rem/1.15 var(--font-family-sans-serif); letter-spacing: -.035em; }
+.login-page[data-login-style="centered"] .form-login .input-group::before { z-index: 1; inset-inline-start: .875rem; width: 1.125rem; height: 1.125rem; background-color: var(--muted-text); }
+.login-page[data-login-style="centered"] .form-login .input-group input { height: 3rem; padding: .5rem .875rem .5rem 2.75rem; border: 1px solid var(--line-strong); border-radius: .75rem; background: var(--surface-color); color: var(--text-strong); box-shadow: none; }
+.login-page[data-login-style="centered"] .form-login .input-group input:focus { border-color: var(--accent); box-shadow: var(--control-focus-shadow); }
+.login-page[data-login-style="centered"] .form-login .input-group .border { display: none; }
+.login-page .login-form .form-login .cbi-button-apply { min-height: 3rem; border-radius: .75rem; background-color: var(--fill) !important; letter-spacing: .05em; }
+.login-page[data-login-style="centered"] footer { padding-block: 1.25rem 1.5rem; color: var(--muted-text); font-size: .6875rem; }

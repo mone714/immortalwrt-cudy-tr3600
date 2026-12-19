@@ -1,0 +1,427 @@
+Subject: [PATCH] mediatek: filogic: add support for Cudy TR3600 v1
+
+Cudy TR3600 v1 / R126: MT7987B, MT7990 Wi-Fi, 512 MB RAM, 256 MB SPI-NAND,
+2.5G WAN (RTL8221B) and 2.5G LAN (built-in PHY), one USB 3.0 port, PWM fan.
+
+Differences from the pending OpenWrt submission (openwrt/openwrt#25860): a
+board fan curve with five effective speeds, the fan supply regulator and
+tachometer input, and the EEE quirk measured on this board in openwrt/openwrt#25996.
+
+diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/wifi_devices.json b/package/network/config/wifi-scripts/files-ucode/usr/share/wifi_devices.json
+index 7c46dfc86f5..cbdcc9ad130 100644
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/wifi_devices.json
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/wifi_devices.json
+@@ -192,6 +192,7 @@
+ 		[ "0x14c3", "0x7906", "0x14c3", "0x7906", 0, 0, "MediaTek", "MT7916AN" ],
+ 		[ "0x14c3", "0x7990", "0x14C3", "0x6639", 0, 0, "MediaTek", "MT7996E" ],
+ 		[ "0x14c3", "0x7992", "0x14C3", "0x7992", 0, 0, "MediaTek", "MT7992E" ],
++		[ "0x14c3", "0x7993", "0x14C3", "0x7993", 0, 0, "MediaTek", "MT7990E" ],
+ 		[ "0x14e4", "0xaa52", "0x14e4", "0xaa52", 0, 0, "Broadcom", "BCM43602" ],
+ 		[ "0x02d0", "0xa9a6", "0x0000", "0x0000", 0, 0, "Cypress", "CYW43455" ],
+ 		[ "0x02d0", "0x4345", "0x0000", "0x0000", 0, 0, "Cypress", "CYW43455" ],
+diff --git a/target/linux/mediatek/base-files/lib/preinit/05_set_preinit_iface b/target/linux/mediatek/base-files/lib/preinit/05_set_preinit_iface
+index bf058b1d097..aacbfe77524 100644
+--- a/target/linux/mediatek/base-files/lib/preinit/05_set_preinit_iface
++++ b/target/linux/mediatek/base-files/lib/preinit/05_set_preinit_iface
+@@ -6,6 +6,7 @@ set_preinit_iface() {
+ 	cudy,tr3000-256mb-v1|\
+ 	cudy,tr3000-v1|\
+ 	cudy,tr3000-v1-ubootmod|\
++	cudy,tr3600-v1|\
+ 	glinet,gl-mt2500|\
+ 	glinet,gl-mt2500-airoha|\
+ 	glinet,gl-mt3000|\
+diff --git a/target/linux/mediatek/dts/mt7987b-cudy-tr3600-v1.dts b/target/linux/mediatek/dts/mt7987b-cudy-tr3600-v1.dts
+new file mode 100644
+index 00000000000..96196186af5
+--- /dev/null
++++ b/target/linux/mediatek/dts/mt7987b-cudy-tr3600-v1.dts
+@@ -0,0 +1,346 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++
++/dts-v1/;
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
++
++#include "mt7987b.dtsi"
++
++/ {
++	model = "Cudy TR3600 v1";
++	compatible = "cudy,tr3600-v1", "mediatek,mt7987b", "mediatek,mt7987";
++
++	aliases {
++		label-mac-device = &gmac1;
++		led-boot = &led_status_red;
++		led-failsafe = &led_status_red;
++		led-running = &led_status_white;
++		led-upgrade = &led_status_red;
++		serial0 = &uart0;
++	};
++
++	chosen {
++		bootargs = "console=ttyS0,115200n1 earlycon=uart8250,mmio32,0x11000000 pci=pcie_bus_perf";
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0 0x40000000 0 0x20000000>;
++	};
++
++	gpio-leds {
++		compatible = "gpio-leds";
++
++		led_status_white: led-0 {
++			color = <LED_COLOR_ID_WHITE>;
++			function = LED_FUNCTION_STATUS;
++			gpios = <&pio 48 GPIO_ACTIVE_LOW>;
++		};
++
++		led_status_red: led-1 {
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_STATUS;
++			gpios = <&pio 46 GPIO_ACTIVE_LOW>;
++		};
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		button-mode {
++			label = "mode";
++			linux,code = <BTN_0>;
++			linux,input-type = <EV_SW>;
++			gpios = <&pio 0 GPIO_ACTIVE_LOW>;
++			debounce-interval = <10>;
++		};
++
++		button-reset {
++			label = "reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&pio 1 GPIO_ACTIVE_LOW>;
++			debounce-interval = <10>;
++		};
++	};
++
++	fan_3p3v: regulator-fan-3p3v {
++		compatible = "regulator-fixed";
++		enable-active-high;
++		gpios = <&pio 6 GPIO_ACTIVE_HIGH>;
++		regulator-name = "fan";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++	};
++};
++
++&eth {
++	status = "okay";
++};
++
++&fan {
++	fan-supply = <&fan_3p3v>;
++	/* Level 1 idles from 40 C; levels 2-5 follow the trips below. */
++	cooling-levels = <0 64 112 160 208 255>;
++	/* Tachometer as in the vendor's 6.12 firmware. A fan without that wire
++	 * reads 0 RPM.
++	 */
++	interrupt-parent = <&pio>;
++	interrupts = <5 IRQ_TYPE_EDGE_RISING>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&fan_tach_pins>;
++	pwms = <&pwm 0 50000 0>;
++	status = "okay";
++};
++
++&gmac0 {
++	nvmem-cells = <&macaddr_bdinfo_de00 1>;
++	nvmem-cell-names = "mac-address";
++	phy-handle = <&phy1>;
++	phy-mode = "2500base-x";
++	status = "okay";
++};
++
++&gmac1 {
++	nvmem-cells = <&macaddr_bdinfo_de00 0>;
++	nvmem-cell-names = "mac-address";
++	phy-handle = <&phy15>;
++	phy-mode = "internal";
++	status = "okay";
++};
++
++&mdio {
++	phy1: phy@1 {
++		compatible = "ethernet-phy-ieee802.3-c45";
++		reg = <1>;
++		reset-gpios = <&pio 42 GPIO_ACTIVE_LOW>;
++		reset-assert-us = <100000>;
++		reset-deassert-us = <120000>;
++		/* RTL8221B drops traffic at 100M/1G once EEE is negotiated. */
++		eee-broken-100tx;
++		eee-broken-1000t;
++	};
++
++	phy15: phy@f {
++		compatible = "ethernet-phy-ieee802.3-c45";
++		reg = <15>;
++		pinctrl-names = "i2p5gbe-led";
++		pinctrl-0 = <&i2p5gbe_led0_pins>;
++	};
++};
++
++&pcie0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie0_pins>;
++	reset-gpios = <&pio 38 GPIO_ACTIVE_HIGH>;
++	status = "okay";
++
++	pcie@0,0 {
++		reg = <0x0000 0 0 0 0>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		device_type = "pci";
++
++		wifi@0,0 {
++			compatible = "mediatek,mt76";
++			reg = <0x0000 0 0 0 0>;
++
++			#address-cells = <1>;
++			#size-cells = <0>;
++			ieee80211-freq-limit = <2400000 2500000>,
++					       <5170000 5835000>;
++
++			nvmem-cells = <&eeprom_factory_0>;
++			nvmem-cell-names = "eeprom";
++
++			/* Vendor layout: 2.4 GHz shares the LAN/base address. */
++			band@0 {
++				reg = <0>;
++				nvmem-cells = <&macaddr_bdinfo_de00 0>;
++				nvmem-cell-names = "mac-address";
++			};
++
++			band@1 {
++				reg = <1>;
++				nvmem-cells = <&macaddr_bdinfo_de00 16>;
++				nvmem-cell-names = "mac-address";
++			};
++		};
++	};
++};
++
++&pio {
++	fan_tach_pins: fan-tach-pins {
++		conf {
++			pins = "JTAG_JTMS";
++			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;	/* 10K */
++			input-enable;
++		};
++	};
++};
++
++&pwm {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pwm_pins>;
++	status = "okay";
++};
++
++&spi0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi0_flash_pins>;
++	status = "okay";
++
++	flash@0 {
++		compatible = "spi-nand";
++		reg = <0>;
++
++		spi-cal-enable;
++		spi-cal-mode = "read-data";
++		spi-cal-datalen = <7>;
++		spi-cal-data = /bits/ 8 <0x53 0x50 0x49 0x4e 0x41 0x4e 0x44>;
++		spi-cal-addrlen = <5>;
++		spi-cal-addr = /bits/ 32 <0x0 0x0 0x0 0x0 0x0>;
++
++		spi-max-frequency = <52000000>;
++		spi-tx-bus-width = <4>;
++		spi-rx-bus-width = <4>;
++
++		mediatek,nmbm;
++		mediatek,bmt-max-ratio = <1>;
++		mediatek,bmt-max-reserved-blocks = <64>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "BL2";
++				reg = <0x0 0x100000>;
++				read-only;
++			};
++
++			partition@100000 {
++				label = "backup";
++				reg = <0x100000 0x80000>;
++			};
++
++			partition@180000 {
++				label = "Factory";
++				reg = <0x180000 0x400000>;
++				read-only;
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					eeprom_factory_0: eeprom@0 {
++						reg = <0x0 0x1e00>;
++					};
++				};
++			};
++
++			partition@580000 {
++				label = "bdinfo";
++				reg = <0x580000 0x40000>;
++				read-only;
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					macaddr_bdinfo_de00: macaddr@de00 {
++						compatible = "mac-base";
++						reg = <0xde00 0x6>;
++						#nvmem-cell-cells = <1>;
++					};
++				};
++			};
++
++			partition@5c0000 {
++				label = "FIP";
++				reg = <0x5c0000 0x200000>;
++				read-only;
++			};
++
++			partition@7c0000 {
++				label = "ubi";
++				reg = <0x7c0000 0xe840000>;
++				compatible = "linux,ubi";
++			};
++		};
++	};
++};
++
++&ssusb {
++	status = "okay";
++};
++
++&tphyu3port0 {
++	status = "okay";
++};
++
++&uart0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart0_pins>;
++	status = "okay";
++};
++
++&cpu_thermal {
++	trips {
++		cpu_trip_fan_low: fan-low {
++			temperature = <65000>;
++			hysteresis = <5000>;
++			type = "active";
++		};
++
++		cpu_trip_fan_med: fan-med {
++			temperature = <72000>;
++			hysteresis = <5000>;
++			type = "active";
++		};
++
++		cpu_trip_fan_high: fan-high {
++			temperature = <80000>;
++			hysteresis = <5000>;
++			type = "active";
++		};
++
++		cpu_trip_fan_max: fan-max {
++			temperature = <88000>;
++			hysteresis = <5000>;
++			type = "active";
++		};
++	};
++
++	cooling-maps {
++		/* The SoC defaults map level 2 at 85 C and level 3 at 115 C. The
++		 * board curve replaces them; cpu-passive keeps level 1 from 40 C.
++		 */
++		/delete-node/ cpu-active-high;
++		/delete-node/ cpu-active-low;
++
++		fan-low {
++			trip = <&cpu_trip_fan_low>;
++			cooling-device = <&fan 2 2>;
++		};
++
++		fan-med {
++			trip = <&cpu_trip_fan_med>;
++			cooling-device = <&fan 3 3>;
++		};
++
++		fan-high {
++			trip = <&cpu_trip_fan_high>;
++			cooling-device = <&fan 4 4>;
++		};
++
++		fan-max {
++			trip = <&cpu_trip_fan_max>;
++			cooling-device = <&fan 5 5>;
++		};
++	};
++};
+diff --git a/target/linux/mediatek/filogic/base-files/etc/board.d/02_network b/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
+index cc048f6d1e7..fac716790c4 100644
+--- a/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
++++ b/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
+@@ -196,6 +196,7 @@ mediatek_setup_interfaces()
+ 	cudy,tr3000-256mb-v1|\
+ 	cudy,tr3000-v1|\
+ 	cudy,tr3000-v1-ubootmod|\
++	cudy,tr3600-v1|\
+ 	glinet,gl-be10000|\
+ 	glinet,gl-be10000-ubootmod|\
+ 	glinet,gl-mt2500|\
+diff --git a/target/linux/mediatek/image/filogic.mk b/target/linux/mediatek/image/filogic.mk
+index 4a3e6adb496..8e6a19b2deb 100644
+--- a/target/linux/mediatek/image/filogic.mk
++++ b/target/linux/mediatek/image/filogic.mk
+@@ -1629,6 +1629,25 @@ define Device/cudy_tr3000-v1-ubootmod
+ endef
+ TARGET_DEVICES += cudy_tr3000-v1-ubootmod
+ 
++define Device/cudy_tr3600-v1
++  DEVICE_VENDOR := Cudy
++  DEVICE_MODEL := TR3600
++  DEVICE_VARIANT := v1
++  DEVICE_DTS := mt7987b-cudy-tr3600-v1
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES += R126
++  DEVICE_PACKAGES := mt7987-2p5g-phy-firmware kmod-mt7990-firmware \
++	kmod-hwmon-pwmfan kmod-usb3 automount
++  KERNEL_IN_UBI := 1
++  KERNEL_LOADADDR := 0x40000000
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 237824k
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += cudy_tr3600-v1
++
+ define Device/cudy_wr3000-v1
+   DEVICE_VENDOR := Cudy
+   DEVICE_MODEL := WR3000

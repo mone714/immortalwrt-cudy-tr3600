@@ -1,0 +1,84 @@
+diff --git a/luci/luci-app-quickstart/luasrc/controller/istore_backend.lua b/luci/luci-app-quickstart/luasrc/controller/istore_backend.lua
+index 1d3640d..9ddad14 100644
+--- a/luci/luci-app-quickstart/luasrc/controller/istore_backend.lua
++++ b/luci/luci-app-quickstart/luasrc/controller/istore_backend.lua
+@@ -7,6 +7,7 @@ local fs = require "nixio.fs"
+ local ltn12 = require "luci.ltn12"
+ local table = require "table"
+ local util = require "luci.util"
++local jsonc = require "luci.jsonc"
+ 
+ module("luci.controller.istore_backend", package.seeall)
+ 
+@@ -116,6 +117,19 @@ local function connect()
+   return sock
+ end
+ 
++-- The port page shows a USB network card on the row of the WAN
++local function ports_page(sid)
++  if sid and (http.getenv("REQUEST_URI") or ""):match("/istore/network/interface/config/?$") then
++    local found, ports = pcall(require, "luci.tr3600_ports")
++    return found and ports or nil
++  end
++end
++
++local function refuse(message)
++  http.prepare_content("application/json")
++  http.write(jsonc.stringify({ success = -1000, error = message }))
++end
++
+ function istore_backend() 
+   local sid, sdat = get_session()
+   if sid then
+@@ -156,9 +170,21 @@ function istore_backend()
+   end
+   -- input[#input+1] = "X-Forwarded-For: " .. http.getenv("REMOTE_HOST") ..":".. http.getenv("REMOTE_PORT")
+   local num = tonumber(http.getenv("CONTENT_LENGTH")) or 0
++  local ports, content, finish = ports_page(sid), http.source(), nil
++  if ports and http.getenv("REQUEST_METHOD") == "POST" then
++    local parts = {}
++    ltn12.pump.all(content, (ltn12.sink.table(parts)))
++    local body, after = ports.save(table.concat(parts))
++    if not body then
++      sock:close()
++      refuse(after)
++      return
++    end
++    num, content, finish = #body, ltn12.source.string(body), after
++  end
+   input[#input+1] = "Content-Length: " .. tostring(num)
+   input[#input+1] = "\r\n"
+-  local source = ltn12.source.cat(ltn12.source.string(table.concat(input, "\r\n")), http.source())
++  local source = ltn12.source.cat(ltn12.source.string(table.concat(input, "\r\n")), content)
+   local ret = ltn12.pump.all(source, sink_socket(sock, "write sock error")) 
+   if ret ~= 1 then
+     sock:close()
+@@ -204,13 +230,26 @@ function istore_backend()
+   end
+ 
+   local body_buffer = linesrc(true)
++  local answer = {}
++  local sink = ports and ltn12.sink.table(answer) or http.write
+   if chunked == 1 then
+-    ltn12.pump.all(chunksource(sock, body_buffer), http.write)
++    ltn12.pump.all(chunksource(sock, body_buffer), sink)
+   else
+     local body_source = ltn12.source.cat(ltn12.source.string(body_buffer), sock:blocksource())
+-    ltn12.pump.all(body_source, http.write)
++    ltn12.pump.all(body_source, sink)
+   end
+ 
+   sock:close()
++  if ports then
++    answer = table.concat(answer)
++    if finish then
++      local done = jsonc.parse(answer)
++      local failed = type(done) == "table" and done.success == 0 and not done.error and finish()
++      answer = failed and jsonc.stringify({ success = -1000, error = failed }) or answer
++    elseif http.getenv("REQUEST_METHOD") == "GET" then
++      answer = ports.view(answer)
++    end
++    http.write(answer)
++  end
+ end
+ 

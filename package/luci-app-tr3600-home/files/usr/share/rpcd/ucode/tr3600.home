@@ -1,0 +1,456 @@
+// Everything the home page shows: "status" is the present, "history" the last
+// 24 hours kept by tr3600-home-history.
+// Traffic is reported as ever-growing counters with the time they were read
+// ("t", ms), so each open page works out its own rates.
+'use strict';
+
+import { access, basename, dirname, glob, open, readfile, realpath, statvfs } from 'fs';
+import { cursor } from 'uci';
+import { request as rtnl, 'const' as RT } from 'rtnl';
+import { request as nl80211, 'const' as NL } from 'nl80211';
+import { NET, ask, connection_kind, default_device, line_in_use, lines, load, now, owner, physical, read_record, text } from 'tr3600.net';
+
+const MAC = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+// Neighbour states, linux/neighbour.h
+const CONFIRMED = 0x02 | 0x08 | 0x10, STALE = 0x04, UNUSABLE = 0x01 | 0x20 | 0x40, PERMANENT = 0x80;
+const AP = 3;
+// enum nl80211_chan_width, in MHz
+const WIDTHS = [ 20, 20, 40, 80, 160, 160, 5, 10, 1, 2, 4, 8, 16, 320 ];
+
+const WIFI = '/var/run/tr3600-wifi-temp', WIFI_READER = '/usr/libexec/tr3600-wifi-temp';
+
+// Kept between calls: rpcd loads this file once.
+let connections = {}, totals = {}, active = {}, generation = 0, sampled, due = 0;
+let ports = {}, capabilities = {}, kinds, kept = {};
+
+function positive(path) {
+	const value = int(text(path));
+	return value > 0 ? value : null;
+}
+
+// ucode objects never reuse the room of deleted keys and slow down by a factor
+// of a hundred, so the ones kept between calls are copied instead.
+function only(object, test) {
+	const left = {};
+	for (let key, value in object)
+		if (test(key, value))
+			left[key] = value;
+	return left;
+}
+
+// Files and settings that hardly ever change need not be read on every call.
+function cached(key, seconds, read) {
+	const time = now();
+	if (!kept[key] || time - kept[key].time >= seconds * 1000)
+		kept[key] = { time, value: read() };
+	return kept[key].value;
+}
+
+// nf_conntrack prints IPv6 addresses in full.
+function full(ip) {
+	if (index(ip, ':') < 0)
+		return ip;
+	const bytes = iptoarr(ip);
+	return bytes && sprintf('%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x', ...bytes);
+}
+
+// Count the connections, and add what each one moved since the last read to the device owning it.
+// Totals keep growing when a connection disappears. Only traffic crossing the
+// router counts: not between LAN devices (port forwards used from inside
+// included) and not with the router itself.
+function track(hosts, routers) {
+	const started = now();
+	if (started < due)
+		return;
+	const first = sampled == null, table = open('/proc/net/nf_conntrack');
+	const accounting = text('/proc/sys/net/netfilter/nf_conntrack_acct') == '1';
+	sampled = table && accounting ? started : null;
+	kinds = table ? { tcp: 0, udp: 0, other: 0 } : null;
+	if (!table)
+		return;
+
+	generation++;
+	for (let line = table.read('line'); length(line); line = table.read('line')) {
+		const kind = connection_kind(line);
+		if (kind)
+			kinds[kind]++;
+		if (!accounting)
+			continue;
+		// src dst sport dport packets bytes, then the same for the reply
+		const field = split(line, '=');
+		if (length(field) < 13 || substr(field[3], -6) != ' dport')
+			continue;
+		const start = index(line, ' src='), key = substr(line, 9, 5) + substr(line, start, index(line, ' packets=') - start);
+		const sent = int(field[6]), received = int(field[12]), known = connections[key];
+		let up = sent, down = received;
+		if (known) {
+			if (sent >= known[0])
+				up -= known[0];
+			if (received >= known[1])
+				down -= known[1];
+		}
+		connections[key] = [ sent, received, generation ];
+		if (first && !known || !up && !down)
+			continue;
+
+		const source = substr(field[1], 0, -4), target = substr(field[2], 0, -6);
+		let mac = hosts[source];
+		if (mac) {
+			if (routers[target] || hosts[target])
+				continue;
+		}
+		else {
+			mac = hosts[substr(field[7], 0, -4)];
+			if (!mac || routers[source])
+				continue;
+			const swap = up;
+			up = down;
+			down = swap;
+		}
+		totals[mac] ??= [ 0, 0 ];
+		totals[mac][0] += down;
+		totals[mac][1] += up;
+		active[mac] = generation;
+	}
+	table.close();
+
+	// A read that races with table changes can miss entries. Forget one only
+	// after several misses, or its whole history would count again.
+	if (generation % 3 == 0) {
+		connections = only(connections, (key, entry) => entry[2] >= generation - 2);
+		const present = {};
+		for (let ip, mac in hosts)
+			present[mac] = true;
+		totals = only(totals, mac => present[mac]);
+		active = only(active, mac => present[mac]);
+	}
+	// Spend at most about 5 % of one core here, however many pages are open.
+	due = started + max(3000, 20 * (now() - started));
+}
+
+function port(device) {
+	device = physical(device);
+	const path = `${NET}/${device}`;
+	if (!device || !access(path))
+		return {};
+	if (!exists(capabilities, device)) {
+		const answer = ask('network.device', 'status', { name: device });
+		if (answer)
+			capabilities[device] = max(0, ...map(answer['link-supported'] ?? [], mode => int(mode))) || null;
+	}
+	return {
+		device, carrier: text(`${path}/carrier`) == '1',
+		speed: positive(`${path}/speed`), max: capabilities[device],
+		down: int(text(`${path}/statistics/rx_bytes`)), up: int(text(`${path}/statistics/tx_bytes`)), t: now()
+	};
+}
+
+function usb_parent(device) {
+	const path = realpath(`${NET}/${device}/device`);
+	return path && match(path, /\/usb[0-9]+\//) ? dirname(path) : null;
+}
+
+function usb_line(uci, status) {
+	let device = status?.device ?? uci.get('network', 'usbwan', 'device');
+	if (!device || !usb_parent(device))
+		device = filter(map(glob(`${NET}/*/device`), path => basename(dirname(path))),
+			name => usb_parent(name) && !access(`${NET}/${name}/phy80211`) && !access(`${NET}/${name}/master`))[0];
+	const parent = device && usb_parent(device);
+	return {
+		configured: uci.get('network', 'usbwan') == 'interface',
+		disabled: uci.get('network', 'usbwan', 'disabled') == '1',
+		present: !!parent,
+		...(parent ? {
+			...port(device),
+			speed: positive(`${parent}/speed`), max: null,
+			product: text(`${parent}/product`), vendor: text(`${parent}/manufacturer`)
+		} : {}),
+		connected: !!status?.up,
+		address: status?.['ipv4-address']?.[0]?.address
+	};
+}
+
+// The line new connections take, from the routing table in use.
+function exit_line(uci, interfaces) {
+	const device = default_device();
+	if (!device)
+		return null;
+
+	const same = filter(interfaces, item => item.up && item.l3_device == device);
+	const main = owner(same, device);
+	const collect = key => {
+		const all = [];
+		for (let item in same)
+			push(all, ...(item[key] ?? []));
+		return all;
+	};
+	// With "noresolv" dnsmasq ignores the servers handed out by the line.
+	const dnsmasq = uci.get_first('dhcp', 'dnsmasq'), servers = uci.get('dhcp', dnsmasq ?? '', 'server');
+	const fixed = dnsmasq && uci.get('dhcp', dnsmasq, 'noresolv') == '1'
+		? filter(type(servers) == 'array' ? servers : [ servers ], server => server && substr(server, 0, 1) != '/') : [];
+	return {
+		interface: main?.interface ?? device,
+		address: collect('ipv4-address')[0]?.address,
+		ipv6: map(collect('ipv6-address'), item => item.address),
+		ipv6_prefix: map(collect('ipv6-prefix'), item => `${item.address}/${item.mask}`),
+		dns: uniq(length(fixed) ? fixed : collect('dns-server')),
+		// PPPoE does not see offloaded packets, the port it runs on does.
+		...port(main?.device ?? device)
+	};
+}
+
+function band(radio) {
+	const links = radio.mlo_links ?? [];
+	if (length(links) > 1)
+		return { id: 'mlo', width: max(...map(links, link => WIDTHS[link.channel_width] ?? 0)) };
+	const source = links[0] ?? radio, frequency = source.wiphy_freq;
+	return frequency && {
+		id: frequency < 3000 ? '2g' : frequency < 5925 ? '5g' : '6g', width: WIDTHS[source.channel_width]
+	};
+}
+
+// LuCI's own host hints come from rpcd too, which cannot call itself.
+function device_names(uci) {
+	const names = {}, addresses = {};
+	for (let path in [ '/etc/hosts', ...glob('/tmp/hosts/*') ])
+		for (let line in lines(path)) {
+			const entry = split(line, /[ \t]+/);
+			if (length(entry) > 1 && iptoarr(entry[0]))
+				addresses[full(entry[0])] = entry[1];
+		}
+	for (let line in lines('/etc/ethers')) {
+		const entry = split(line, /[ \t]+/);
+		if (match(uc(entry[0]), MAC) && entry[1] && !iptoarr(entry[1]))
+			names[uc(entry[0])] = entry[1];
+	}
+	uci.foreach('dhcp', 'host', host => {
+		for (let mac in type(host.mac) == 'array' ? host.mac : split(host.mac ?? '', ' '))
+			if (host.name)
+				names[uc(mac)] = host.name;
+	});
+	// Names given on the QuickStart device page
+	try {
+		for (let id, record in json(readfile('/etc/quickstart/device-profiles.json')).records)
+			if (type(record.alias) == 'string' && record.alias)
+				names[uc(substr(id, 4))] = record.alias;
+	}
+	catch (e) {}
+	return { names, addresses };
+}
+
+function lan(uci, interfaces, wan) {
+	const networks = {}, members = {}, radios = {}, links = {}, stations = {}, fdb = {}, neighbours = {}, hosts = {}, routers = {};
+
+	for (let item in interfaces) {
+		for (let address in [ ...(item['ipv4-address'] ?? []), ...(item['ipv6-address'] ?? []) ])
+			routers[full(address.address)] = true;
+		for (let prefix in item['ipv6-prefix-assignment'])
+			if (prefix['local-address']?.address)
+				routers[full(prefix['local-address'].address)] = true;
+		const own = item.interface == 'lan' || item.proto == 'static' && !(item.interface in [ 'wan', 'usbwan' ]) &&
+			!(item.device in [ 'lo', wan?.device ]) && !length(filter(item.route, route => route.mask == 0));
+		if (item.up && own)
+			networks[item.l3_device] = length(glob(`${NET}/${item.l3_device}/brif/*`)) > 0;
+	}
+	for (let network, bridge in networks)
+		for (let name in bridge ? map(glob(`${NET}/${network}/brif/*`), path => basename(path)) : [ network ])
+			members[name] = true;
+
+	const read = now();
+	for (let radio in nl80211(NL.NL80211_CMD_GET_INTERFACE, NL.NLM_F_DUMP))
+		if (radio.iftype == AP && members[radio.ifname]) {
+			const type = band(radio);
+			if (!type)
+				continue;
+			radios[radio.ifname] = type.id;
+			links[type.id] ??= { id: type.id, width: 0 };
+			links[type.id].width = max(links[type.id].width, type.width ?? 0);
+			for (let station in nl80211(NL.NL80211_CMD_GET_STATION, NL.NLM_F_DUMP, { dev: radio.ifname })) {
+				const info = station.sta_info, rate = info?.tx_bitrate;
+				stations[uc(station.mac)] = {
+					link: type.id, signal: info?.signal ?? info?.signal_avg,
+					rate: (rate?.bitrate32 ?? rate?.bitrate ?? 0) / 10 || null,
+					down: info?.tx_bytes64 ?? info?.tx_bytes, up: info?.rx_bytes64 ?? info?.rx_bytes, t: read
+				};
+			}
+		}
+	for (let name in members) {
+		// A repeater on WDS appears as its own port below the access point.
+		const parent = radios[replace(name, /\.sta[0-9]+$/, '')];
+		if (parent)
+			radios[name] = parent;
+		else if (!access(`${NET}/${name}/phy80211`)) {
+			const { device, carrier, speed, max } = port(name);
+			links[device] ??= { id: device, wired: true, carrier, speed, max };
+		}
+	}
+
+	for (let entry in rtnl(RT.RTM_GETNEIGH, RT.NLM_F_DUMP, { family: RT.AF_BRIDGE }))
+		if (networks[entry.master] && !(entry.state & PERMANENT))
+			fdb[uc(entry.lladdr)] = entry.dev;
+	for (let entry in rtnl(RT.RTM_GETNEIGH, RT.NLM_F_DUMP, {})) {
+		if (!(entry.dev in networks) || !entry.lladdr || !entry.dst || entry.state & UNUSABLE)
+			continue;
+		const mac = uc(entry.lladdr), bridge = networks[entry.dev];
+		const device = neighbours[mac] ??= { ips: [], live: false };
+		const confirmed = !!(entry.state & CONFIRMED);
+		device.live ||= confirmed || !bridge && !!(entry.state & STALE);
+		if (!bridge)
+			fdb[mac] = entry.dev;
+		// Addresses the device has left behind stay in the table for a while.
+		if (confirmed)
+			unshift(device.ips, entry.dst);
+		else
+			push(device.ips, entry.dst);
+		hosts[full(entry.dst)] = mac;
+	}
+
+	const leases = [];
+	for (let line in lines(uci.get('dhcp', uci.get_first('dhcp', 'dnsmasq') ?? '', 'leasefile') ?? '/tmp/dhcp.leases')) {
+		const entry = split(line, ' '), mac = uc(entry[1] ?? '');
+		if (!match(mac, MAC))
+			continue;
+		push(leases, { mac, ip: entry[2], name: entry[3] });
+		hosts[entry[2]] ??= mac;
+	}
+	track(hosts, routers);
+
+	const known = cached('names', 15, () => device_names(uci)), devices = [], placed = {};
+	for (let mac in uniq([ ...keys(stations), ...keys(neighbours), ...keys(fdb) ])) {
+		const station = stations[mac], neighbour = neighbours[mac];
+		const leased = map(filter(leases, lease => lease.mac == mac), lease => lease.ip);
+		const all = uniq([ ...leased, ...(neighbour?.ips ?? []) ]);
+		const v6 = filter(all, ip => index(ip, ':') >= 0), global = filter(v6, ip => !match(ip, /^fe80:/i));
+		const ips = [ ...filter(all, ip => index(ip, ':') < 0), ...(length(global) ? global : v6) ];
+		let place = station;
+		if (!station) {
+			// Offloaded traffic does not refresh the bridge table, so remember
+			// the port while the device still answers or transfers.
+			const name = fdb[mac] ?? ports[mac], seen = fdb[mac] || neighbour?.live || active[mac] == generation;
+			if (name)
+				placed[mac] = name;
+			// The table keeps a wireless device for minutes after it has left.
+			if (!name || !seen || !length(ips) || radios[name] && !match(name, /\.sta[0-9]+$/))
+				continue;
+			const total = totals[mac] ?? [ 0, 0 ];
+			place = {
+				link: radios[name] ?? physical(name),
+				...(sampled != null ? { down: total[0], up: total[1], t: sampled } : {})
+			};
+		}
+		const named = filter(ips, ip => known.addresses[full(ip)])[0];
+		push(devices, { mac, ips, name: known.names[mac] ?? filter(leases, lease => lease.mac == mac && lease.name != '*')[0]?.name ?? (named && known.addresses[full(named)]), ...place });
+	}
+	ports = placed;
+	return { links: values(links), devices, connections: kinds };
+}
+
+// One entry per USB disk; used and total cover its mounted partitions.
+function disks() {
+	const found = {}, done = {};
+	for (let path in glob('/sys/class/block/sd*'))
+		if (!access(`${path}/partition`) && positive(`${path}/size`) && match(realpath(path) ?? '', /\/usb[0-9]+\//))
+			found[basename(path)] = { device: basename(path), size: positive(`${path}/size`) * 512, mounted: false };
+	for (let line in lines('/proc/self/mounts')) {
+		const entry = split(line, ' '), name = match(entry[0], /^\/dev\/(sd[a-z]+)[0-9]*$/), disk = found[name?.[1]];
+		if (!disk || done[name[0]])
+			continue;
+		const space = statvfs(replace(entry[1], /\\([0-7]{3})/g, (all, code) => chr(int(code, 8))));
+		if (!space)
+			continue;
+		done[name[0]] = disk.mounted = true;
+		disk.total = (disk.total ?? 0) + space.totalsize;
+		disk.used = (disk.used ?? 0) + space.totalsize - space.freesize;
+	}
+	return values(found);
+}
+
+// tr3600-wifi-temp explains why these are not read here. A reading is good for 15 seconds.
+function wifi_temperatures() {
+	let read = lines(WIFI);
+	const age = () => length(read[0]) ? now() / 1000 - int(read[0]) : 99;
+	if (age() >= 4 && access(WIFI_READER)) {
+		system(`${WIFI_READER}${age() < 15 ? '' : ' wait'}`);
+		read = lines(WIFI);
+	}
+	return age() < 15 ? slice(read, 1) : [];
+}
+
+// Each sensor on its own; one that cannot be read is left out.
+function temperatures() {
+	const result = {}, put = (key, path) => {
+		const value = path && positive(path);
+		if (value)
+			result[key] = value / 1000.0;
+	};
+	for (let path in glob('/sys/class/thermal/thermal_zone*'))
+		if (text(`${path}/type`) == 'cpu-thermal')
+			put('cpu', `${path}/temp`);
+	// Only the RTL8221B of the WAN port has a sensor; the built-in LAN PHY has none.
+	put('ethernet', glob(`${NET}/eth*/phydev/hwmon/hwmon*/temp1_input`)[0]);
+	// mt7996_<phy>.<band>; this board wires band 0 to 2.4 GHz and band 1 to 5 GHz.
+	for (let line in wifi_temperatures()) {
+		const wifi = match(line, /^mt7996_.*\.([01]) ([0-9]+)$/);
+		if (wifi)
+			result[wifi[1] == '0' ? 'wifi_2g' : 'wifi_5g'] = int(wifi[2]) / 1000.0;
+	}
+	return result;
+}
+
+function system_status() {
+	const stat = lines('/proc/stat'), ticks = map(slice(split(stat[0], /[ ]+/), 1, 9), value => int(value));
+	const memory = key => int(match(readfile('/proc/meminfo') ?? '', regexp(`${key}:[ ]+([0-9]+)`))?.[1]);
+	const fan = filter(glob('/sys/class/hwmon/hwmon*'), path => text(`${path}/name`) == 'pwmfan')[0];
+	const date = localtime();
+	let total = 0;
+	for (let value in ticks)
+		total += value;
+	return {
+		model: text('/tmp/sysinfo/model'),
+		...cached('release', 3600, () => ({
+			firmware: match(readfile('/etc/openwrt_release') ?? '', /DISTRIB_DESCRIPTION='([^']*)'/)?.[1],
+			kernel: text('/proc/sys/kernel/osrelease')
+		})),
+		time: sprintf('%04d-%02d-%02d %02d:%02d:%02d', date.year, date.mon, date.mday, date.hour, date.min, date.sec),
+		uptime: int(readfile('/proc/uptime')),
+		cpu: { idle: ticks[3] + ticks[4], total },
+		load: load(), cores: length(filter(stat, line => match(line, /^cpu[0-9]/))),
+		temperatures: temperatures(),
+		fan: fan ? { percent: int((int(text(`${fan}/pwm1`)) * 100 + 127) / 255), rpm: positive(`${fan}/fan1_input`) } : null,
+		memory: { total: memory('MemTotal'), available: memory('MemAvailable') },
+		disks: cached('disks', 20, disks)
+	};
+}
+
+function status() {
+	const interfaces = ask('network.interface', 'dump')?.interface, uci = cursor();
+	// Without netifd everything would look unplugged. No answer is closer to the truth.
+	if (!interfaces)
+		return {};
+	const wan = filter(interfaces, item => item.interface == 'wan')[0];
+	const usb = filter(interfaces, item => item.interface == 'usbwan')[0];
+	const exit = exit_line(uci, interfaces);
+	let domain;
+	uci.foreach('ddns', 'service', service => {
+		if (service.enabled == '1')
+			domain ??= service.lookup_host;
+	});
+	return {
+		system: system_status(),
+		wan: {
+			configured: !!wan, connected: !!wan?.up, address: wan?.['ipv4-address']?.[0]?.address,
+			...port(wan?.device ?? '')
+		},
+		usb: usb_line(uci, usb),
+		exit, line: line_in_use(exit?.device, exit?.interface == 'usbwan'),
+		address: filter(interfaces, item => item.interface == 'lan')[0]?.['ipv4-address']?.[0]?.address,
+		failover: text('/var/run/tr3600-failover') || null,
+		domain,
+		...lan(uci, interfaces, wan)
+	};
+}
+
+return { 'tr3600.home': {
+	status: { call: () => status() },
+	history: { call: () => ({ now: now() / 1000.0, points: read_record() }) }
+} };

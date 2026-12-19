@@ -1,0 +1,11 @@
+{
+    "luci-theme-fuckme": {
+        "description": "Grant UCI access for luci-theme-fuckme",
+        "read": {
+            "ubus": {
+                "luci.fuckme_appearance": [ "get" ]
+            },
+            "uci": [ "fuckme" ]
+        }
+    }
+}

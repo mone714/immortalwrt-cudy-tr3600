@@ -1,0 +1,13 @@
+diff --git a/utils/smartmontools/files/smartd.init b/utils/smartmontools/files/smartd.init
+index ae849ad..21da4a1 100644
+--- a/utils/smartmontools/files/smartd.init
++++ b/utils/smartmontools/files/smartd.init
+@@ -7,6 +7,8 @@ USE_PROCD=1
+ PROG=/usr/sbin/smartd
+ 
+ start_service() {
++	# Nothing to watch without a disk. Hotplug calls this again.
++	ls /sys/block | grep -qE '^(sd|nvme)' || return 0
+ 	procd_open_instance
+ 	procd_set_param command "$PROG"
+ 	procd_append_param command -n -q never

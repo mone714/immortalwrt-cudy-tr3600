@@ -1,0 +1,56 @@
+#!/bin/sh
+# Show and persist the mt7996e WED boot parameter. Never reloads the driver.
+CONF=/etc/modules.conf
+PARAM=/sys/module/mt7996e/parameters/wed_enable
+DEBUG=/sys/kernel/debug
+fail() { echo "$*" >&2; exit 1; }
+
+configured() {
+	sed -n 's/^[ 	]*options[ 	]\{1,\}mt7996e[ 	]\{1,\}\(.*[ 	]\)\{0,1\}wed_enable=\([^ 	#]*\).*/\2/p' "$CONF" 2>/dev/null |
+		tail -n 1 | grep -q '^[1Yy]$' && echo 1 || echo 0
+}
+
+apply() {
+	local temp
+	[ -r "$PARAM" ] || fail 'mt7996e 驱动未加载，无法设置 WED'
+	temp=$(mktemp "$CONF.XXXXXX") || fail '无法写入配置'
+	trap 'rm -f "$temp"' EXIT
+	# Drop earlier WED settings, keep every other option and comment.
+	[ ! -f "$CONF" ] || awk '
+		/^[ \t]*options[ \t]+mt7996e([ \t]|$)/ {
+			gsub(/[ \t]+wed_enable=[^ \t#]*/, "")
+			if ($0 ~ /^[ \t]*options[ \t]+mt7996e[ \t]*$/) next
+		}
+		{ print }' "$CONF" > "$temp" || fail '无法写入配置'
+	[ "$1" = 0 ] || echo 'options mt7996e wed_enable=1' >> "$temp"
+	chmod 644 "$temp" && mv "$temp" "$CONF" || fail '无法写入配置'
+	logger -t tr3600-wed "WED after reboot: $1"
+}
+
+status() {
+	local supported=0 running=0 attached=0 file
+	if [ -r "$PARAM" ]; then
+		supported=1
+		grep -q '^[1Y]$' "$PARAM" && running=1
+	fi
+	for file in "$DEBUG"/wed*/txinfo; do
+		[ -r "$file" ] && [ -n "$(head -c 1 "$file")" ] && attached=1
+	done
+	. /usr/share/libubox/jshn.sh
+	json_init
+	json_add_boolean supported "$supported"
+	json_add_boolean configured "$(configured)"
+	json_add_boolean running "$running"
+	json_add_boolean attached "$attached"
+	json_add_boolean hw_offload "$([ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 1 ] &&
+		[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = 1 ] && echo 1 || echo 0)"
+	json_add_string log "$(dmesg 2>/dev/null | grep -iE 'wed|mt799[0-9].*(fail|error)' | tail -n 40)"
+	json_dump
+}
+
+case "$*" in
+	status) status ;;
+	'set 0') apply 0; status ;;
+	'set 1') apply 1; status ;;
+	*) fail 'Usage: tr3600-wed status | set 0/1' ;;
+esac

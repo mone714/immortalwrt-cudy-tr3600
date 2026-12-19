@@ -1,0 +1,10 @@
+#!/bin/sh
+# Only used to write the first /etc/config/system and /etc/config/wireless; names
+# set later stay. Both bands share one name, so devices choose the band themselves.
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+ucidef_set_hostname 'cudy-tr3600'
+ucidef_set_wireless all 'cudy-tr3600'
+board_config_flush
+exit 0

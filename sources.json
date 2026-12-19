@@ -1,0 +1,32 @@
+{
+  "immortalwrt": {
+    "url": "https://github.com/immortalwrt/immortalwrt.git",
+    "commit": "78eb1c4aeb24ef3f48676a682255beb7fa31bc8b",
+    "revision": "r44452-78eb1c4aeb2"
+  },
+  "feeds": {
+    "packages": {"url": "https://github.com/immortalwrt/packages.git", "commit": "1b1c520da8b5249c6c902e42bf6685c21c5e4d55"},
+    "luci": {"url": "https://github.com/immortalwrt/luci.git", "commit": "5ee584a3bab1e8766c1adc9e0aae260ee766584d"},
+    "routing": {"url": "https://github.com/openwrt/routing.git", "commit": "ea8633da9c461a9bdc62a0323439d31180762e03"},
+    "telephony": {"url": "https://github.com/openwrt/telephony.git", "commit": "06feffc2c154993f555b43756ef7db6dd7e58225"},
+    "video": {"url": "https://github.com/openwrt/video.git", "commit": "55ed35b106afe87ce287fc5362509460d395a80f"}
+  },
+  "extra_feeds": {
+    "istore": {
+      "url": "https://github.com/linkease/istore.git", "commit": "a97ace34f2da358a015b094d326bba2697697f2e",
+      "install": ["luci-app-store"]
+    },
+    "nas_packages": {
+      "url": "https://github.com/linkease/nas-packages.git", "commit": "f27dbe6f937200b95fc628b2d32d933558b5a02d",
+      "install": ["quickstart"]
+    },
+    "nas_luci": {
+      "url": "https://github.com/linkease/nas-packages-luci.git", "commit": "89934aa92a0da9231a654cae00f34ae2441d9e61",
+      "install": ["luci-app-quickstart"]
+    },
+    "run_installer": {
+      "url": "https://github.com/wukongdaily/luci-app-run.git", "commit": "a114f683c19bcac4b8c378048e94408bed183b2f",
+      "install": ["luci-app-run"]
+    }
+  }
+}

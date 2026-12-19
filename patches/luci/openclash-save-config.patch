@@ -1,0 +1,21 @@
+Subject: luci-app-openclash: save the config page again
+
+The page sent its read-only "Runtime Config" as an ordinary form field. That text
+is over 100 KB even for the built-in template, more than LuCI accepts in one field,
+so "Commit Settings" and "Apply Settings" always ended in an error page.
+
+diff --git a/applications/luci-app-openclash/luasrc/view/openclash/config_merge_editor.htm b/applications/luci-app-openclash/luasrc/view/openclash/config_merge_editor.htm
+index 6321267..ffba688 100644
+--- a/applications/luci-app-openclash/luasrc/view/openclash/config_merge_editor.htm
++++ b/applications/luci-app-openclash/luasrc/view/openclash/config_merge_editor.htm
+@@ -55,6 +55,10 @@ if (myEditor_use && myEditor_def) {
+ 		config_merge_editor(myEditor_use, myEditor_def, myEditor_div_use, myEditor_div_def, true, false, 'auto', '700px');
+ 	});
+ 	ocStreamEditorOnSubmit(myEditor_use);
++	// The read-only text is never saved, and LuCI refuses a request with a field over 100 KB.
++	myEditor_def.form.addEventListener('submit', function() {
++		myEditor_def.value = OC_EDITOR_STREAM_MARKER;
++	});
+ }
+ })();
+ 

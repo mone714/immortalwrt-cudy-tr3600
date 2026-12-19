@@ -1,0 +1,7 @@
+/immortalwrt/
+/dist/
+/audit/
+/*.log
+/features.txt
+__pycache__/
+.DS_Store

@@ -1,0 +1,56 @@
+{
+  "quickstart": {
+    "title": "网络向导（网口配置、磁盘阵列、S.M.A.R.T.）",
+    "default": true,
+    "packages": ["luci-app-quickstart", "quickstart", "kmod-md-raid0", "kmod-md-raid1", "kmod-md-raid10", "kmod-md-raid456"],
+    "files": ["usr/sbin/quickstart", "etc/init.d/quickstart", "usr/libexec/quickstart/idle-exit.sh", "usr/lib/lua/luci/controller/quickstart.lua", "www/luci-static/quickstart/index.js"]
+  },
+  "openclash": {
+    "title": "OpenClash 代理（含 Meta 内核）",
+    "default": true,
+    "packages": ["luci-app-openclash", "tr3600-mihomo"],
+    "files": ["etc/init.d/openclash", "etc/openclash/core/clash_meta"]
+  },
+  "acceleration": {
+    "title": "网络加速（WED 无线硬件加速，实验性）",
+    "default": false,
+    "packages": ["luci-app-tr3600-wed"],
+    "files": ["usr/libexec/tr3600-wed", "www/luci-static/resources/view/network/tr3600-wed.js"]
+  },
+  "tailscale": {
+    "title": "Tailscale 异地组网",
+    "default": false,
+    "packages": ["luci-app-tailscale-community", "tailscale"],
+    "files": ["usr/sbin/tailscaled"]
+  },
+  "zerotier": {
+    "title": "ZeroTier 异地组网",
+    "default": false,
+    "packages": ["luci-app-zerotier", "zerotier"],
+    "files": ["usr/bin/zerotier-one"]
+  },
+  "wireguard": {
+    "title": "WireGuard VPN",
+    "default": false,
+    "packages": ["luci-proto-wireguard", "wireguard-tools", "kmod-wireguard"],
+    "files": ["usr/bin/wg", "www/luci-static/resources/protocol/wireguard.js"]
+  },
+  "adguardhome": {
+    "title": "AdGuard Home 去广告",
+    "default": false,
+    "packages": ["luci-app-adguardhome", "adguardhome"],
+    "files": ["usr/bin/AdGuardHome"]
+  },
+  "samba": {
+    "title": "Samba 文件共享",
+    "default": false,
+    "packages": ["luci-app-samba4", "samba4-server"],
+    "files": ["etc/init.d/samba4"]
+  },
+  "https_dns_proxy": {
+    "title": "HTTPS DNS 代理",
+    "default": false,
+    "packages": ["luci-app-https-dns-proxy", "https-dns-proxy"],
+    "files": ["usr/sbin/https-dns-proxy", "etc/init.d/https-dns-proxy"]
+  }
+}

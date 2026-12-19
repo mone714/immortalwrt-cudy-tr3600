@@ -1,0 +1,27 @@
+diff --git a/utils/usbmuxd/files/usbmuxd.hotplug b/utils/usbmuxd/files/usbmuxd.hotplug
+index 84986cc..cb9124e 100644
+--- a/utils/usbmuxd/files/usbmuxd.hotplug
++++ b/utils/usbmuxd/files/usbmuxd.hotplug
+@@ -1,4 +1,9 @@
+ case "$ACTION" in
++	add|remove)
++		case "$DEVTYPE:$PRODUCT" in
++			usb_device:5ac/12[9a]?/*) /etc/init.d/usbmuxd enabled && /etc/init.d/usbmuxd start ;;
++		esac
++		;;
+ 	bind)
+ 		dev=/sys$DEVPATH
+ 
+diff --git a/utils/usbmuxd/files/usbmuxd.init b/utils/usbmuxd/files/usbmuxd.init
+index 9ea9ef5..c083132 100644
+--- a/utils/usbmuxd/files/usbmuxd.init
++++ b/utils/usbmuxd/files/usbmuxd.init
+@@ -6,6 +6,8 @@ USE_PROCD=1
+ PROG=/usr/sbin/usbmuxd
+ 
+ start_service() {
++	# Only wanted with an iPhone or iPad connected. Hotplug calls this again.
++	grep -qs '^PRODUCT=5ac/12[9a]' /sys/bus/usb/devices/*/uevent || return 0
+ 	procd_open_instance
+ 	procd_set_param command $PROG --systemd
+ 	procd_set_param stderr 1

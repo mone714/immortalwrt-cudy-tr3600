@@ -1,0 +1,20 @@
+Subject: wifi-scripts: use the default network name without a country as well
+
+The base drops the board's default name for every band but 2.4 GHz unless a
+country is set too. It enables these radios regardless, so the name is all that
+changes: both bands of the TR3600 get the same one.
+
+diff --git a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+index 78f1187a966..e18454bbbff 100644
+--- a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
++++ b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+@@ -115,9 +115,6 @@ for (let phy_name, phy in wlan) {
+ 		if (provision_country)
+ 			country = provision_country;
+ 
+-		if (!country && band_name != '2g')
+-			defaults = null;
+-
+ 		if (length(info.radios) > 0)
+ 			id += `\nset ${s}.radio='${radio.index}'`;
+ 

@@ -1,0 +1,301 @@
+#!/bin/sh
+# Follow the saved curve with a stepless PWM output. While this runs, the trips
+# that let the kernel step the fan are parked at FAILSAFE; every other trip
+# keeps protecting the CPU. A clean stop hands the fan back to the kernel.
+. /usr/lib/tr3600-fan.sh
+
+TICK=1
+JUMP=2000         # readings this far above the average are heat if two of three are
+BAND=1000         # cooling has to exceed this before the output falls
+WIDE=3000         # the same before full speed ends or the fan stops
+SLEW=500          # and then it follows by at most this per tick
+FULL_SPEED=90000
+FAILSAFE=95000
+TEST_LIMIT=80000
+MANUAL_SECONDS=120
+SPINNING=150      # RPM
+
+log() { logger -t tr3600-fan "$*"; }
+state() { echo "$*" > "$RUN/state"; }
+# The shell waits by itself, which saves starting a process every second. Should the
+# read fail, also because of a signal, sleep instead: this must not be a busy loop.
+pause() {
+	read -r -t "$1" -u 3 _ 2>/dev/null
+	[ $? -gt 128 ] || sleep "$1"
+}
+read_temp() {
+	T=
+	read -r T 2>/dev/null < "$ZONE/temp"
+	case "$T" in ''|*[!0-9]*) T=; return 1;; esac
+}
+read_rpm() {
+	RPM=0
+	[ -r "$FAN/fan1_input" ] && read -r RPM 2>/dev/null < "$FAN/fan1_input"
+	case "$RPM" in ''|*[!0-9]*) RPM=0;; esac
+}
+
+# The step_wise governor only writes the fan when one of these trips changes its
+# request. That includes one last write of level 0 when they let go.
+park_trips() {
+	local d name trip temp
+	for d in "$ZONE"/cdev[0-9]*; do
+		[ -f "$d/type" ] && read -r name < "$d/type" && [ "$name" = pwm-fan ] || continue
+		read -r trip < "${d}_trip_point"
+		[ -f "$ZONE/trip_point_${trip}_temp" ] || continue
+		read -r temp < "$ZONE/trip_point_${trip}_temp"
+		[ "$temp" != "$FAILSAFE" ] || continue
+		case "$PARKED" in *" $trip:"*) ;; *)
+			echo "$trip $temp" 2>/dev/null >> "$RUN/trips" || continue
+			PARKED="$PARKED $trip:$temp";;
+		esac
+		echo "$FAILSAFE" > "$ZONE/trip_point_${trip}_temp"
+	done
+}
+
+restore_trips() {
+	local trip temp
+	[ -f "$RUN/trips" ] || return
+	while read -r trip temp; do
+		echo "$temp" > "$ZONE/trip_point_${trip}_temp"
+	done < "$RUN/trips"
+	rm -f "$RUN/trips"
+}
+
+curve_pwm() {
+	local point temp percent last= last_percent
+	PWM=255
+	for point in $CURVE; do
+		temp=$((${point%:*} * 1000)) percent=${point#*:}
+		if [ "$1" -le "$temp" ]; then
+			if [ -z "$last" ]; then
+				PWM=$(((percent * 255 + 50) / 100))
+			else
+				PWM=$((((last_percent * (temp - $1) + percent * ($1 - last)) * 255 / (temp - last) + 50) / 100))
+			fi
+			return
+		fi
+		last=$temp last_percent=$percent
+	done
+	PWM=$(((percent * 255 + 50) / 100))
+}
+
+set_pwm() {
+	LAST=$1
+	echo "$1" > "$FAN/pwm1"
+}
+
+# Drive the fan at PWM, unless it already is.
+output() {
+	local current
+	read -r current 2>/dev/null < "$FAN/pwm1" || { log 'Fan driver is gone'; exit 1; }
+	[ "$current" = "$LAST" ] || park_trips
+	if [ "$PWM" -gt 0 ] && [ "$PWM" -lt "$MIN_PWM" ]; then PWM=$MIN_PWM; fi
+	# A standing fan needs more than a turning one.
+	if [ "$PWM" -gt 0 ] && [ "$PWM" -lt "$START_PWM" ]; then
+		read_rpm
+		if [ "$current" = 0 ] || { [ -n "$SPEEDS" ] && [ "$RPM" = 0 ]; }; then PWM=$START_PWM; fi
+	fi
+	LAST=$PWM
+	[ "$current" = "$PWM" ] || set_pwm "$PWM"
+}
+
+# The sensor is noisy by some tenths of a degree, with single readings 2 degrees off.
+# SMOOTH is its average over about 4 s; HELD is what the curve is read at.
+control() {
+	local step band=$BAND
+	if read_temp; then
+		step=$((T - ${SMOOTH:=$T}))
+		if [ "$T" -ge "$FULL_SPEED" ]; then
+			SMOOTH=$T HOT=
+		elif [ "$step" -le "$JUMP" ]; then
+			SMOOTH=$((SMOOTH + step / 4))
+			[ "${HOT:-0}" = 0 ] || HOT=$((HOT - 1))
+		elif [ "${HOT:-0}" -gt 0 ]; then
+			SMOOTH=$T HOT=
+		else
+			HOT=2
+		fi
+		[ "${HELD:=$SMOOTH}" -lt "$FULL_SPEED" ] || band=$WIDE
+		if [ "$SMOOTH" -ge "$HELD" ]; then
+			HELD=$SMOOTH
+		elif [ $((HELD - SMOOTH)) -gt "$band" ]; then
+			HELD=$((HELD - SLEW))
+			[ "$HELD" -ge $((SMOOTH + band)) ] || HELD=$((SMOOTH + band))
+		fi
+	else
+		SMOOTH= HELD= HOT=
+	fi
+	# Full speed and an unreadable sensor do not wait for the average.
+	if [ -z "$T" ] || [ "${HELD:-0}" -ge "$FULL_SPEED" ] || [ -z "$CURVE" ]; then
+		PWM=255
+	else
+		curve_pwm "$HELD"
+		if [ "$PWM" = 0 ] && [ "${LAST:-0}" -gt 0 ]; then
+			curve_pwm $((SMOOTH + WIDE))
+			[ "$PWM" = 0 ] || PWM=$MIN_PWM
+		fi
+	fi
+	output
+}
+
+take_request() {
+	REQUEST= VALUE=
+	[ -f "$RUN/request" ] || return
+	mv -f "$RUN/request" "$RUN/taken" && read -r REQUEST VALUE < "$RUN/taken"
+}
+
+# Only a cool router may be slowed down.
+cool() {
+	read_temp && [ "$T" -lt "$TEST_LIMIT" ] && return
+	state hot
+	return 1
+}
+
+# One second of a test. Fails once the test has to end.
+test_second() {
+	local current
+	pause 1
+	publish again
+	take_request
+	if [ "$REQUEST" = cancel ]; then state idle; return 1; fi
+	cool || return 1
+	read -r current < "$FAN/pwm1"
+	[ "$current" = "$LAST" ] || set_pwm "$LAST"
+}
+
+# Hold an output until two successive readings agree, leaving the speed in RPM.
+measure() {
+	local n=0 steady=0 last=0 change
+	set_pwm "$1"
+	while [ "$n" -lt 12 ] && [ "$steady" -lt 2 ]; do
+		test_second || return 1
+		read_rpm
+		n=$((n + 1)) change=$((RPM - last)) last=$RPM
+		if [ "$n" -gt 1 ] && [ "${change#-}" -le $((60 + RPM / 50)) ]; then steady=$((steady + 1)); else steady=0; fi
+	done
+}
+
+# Without a tachometer wire the input is silent or picks up noise.
+calibrate() {
+	local pwm n=0 min=255 start last speeds
+	state running 0
+	if ! measure 255; then return; fi
+	if [ "$RPM" -lt 300 ] || [ "$RPM" -gt 20000 ]; then state nofeedback; return; fi
+	last=$RPM speeds="255:$RPM"
+	for pwm in 240 224 208 192 176 160 144 128 112 96 88 80 72 64 56 48 40 32 24 16 8; do
+		n=$((n + 1))
+		state running $((n * 4))
+		measure "$pwm" || return
+		[ "$RPM" -ge "$SPINNING" ] || break
+		if [ "$RPM" -gt $((last * 5 / 4 + 100)) ]; then state nofeedback; return; fi
+		last=$RPM min=$pwm speeds="$pwm:$RPM $speeds"
+	done
+	state running 85
+	measure 0 || return
+	start=$min
+	while measure "$start" || return; [ "$RPM" -lt "$SPINNING" ]; do
+		if [ "$start" = 255 ]; then state nofeedback; return; fi
+		start=$((start + 8))
+		[ "$start" -le 255 ] || start=255
+	done
+	# Leave the start some margin: it has to work every time.
+	start=$((start + 16))
+	[ "$start" -le 255 ] || start=255
+	if store calibration calibration min_pwm "$min" start_pwm "$start" speeds "$speeds"; then
+		state done
+		log "Fan turns from PWM $min, starts at $start"
+	else
+		state failed
+	fi
+	load_config
+}
+
+manual() {
+	local left=$MANUAL_SECONDS
+	cool || return
+	state manual
+	set_pwm "$1"
+	while [ "$left" -gt 0 ]; do
+		test_second || return
+		left=$((left - 1))
+		if [ "$REQUEST" = output ]; then
+			left=$MANUAL_SECONDS
+			set_pwm "$VALUE"
+		fi
+	done
+	state idle
+}
+
+# The page finds this daemon, and a later one the trips it parked, through files
+# in /var/run. Put them back if anything removed them.
+publish() {
+	local pid= entry
+	read -r pid 2>/dev/null < "$RUN/pid"
+	if [ "$pid" != $$ ]; then
+		mkdir -p "$RUN"
+		echo $$ 2>/dev/null > "$RUN/pid" || return
+		[ -z "$1" ] || log 'Run files were missing and have been restored'
+	fi
+	if [ -n "$PARKED" ] && [ ! -f "$RUN/trips" ]; then
+		for entry in $PARKED; do echo "${entry%:*} ${entry#*:}"; done > "$RUN/trips"
+	fi
+}
+
+leave() {
+	publish
+	SMOOTH= HELD=   # older than a test that ends here
+	control
+	restore_trips
+	rm -f "$RUN/pid"
+	exit 0
+}
+
+# After a stop: a daemon that was killed left the trips parked and maybe the fan off.
+release() {
+	local pid= new= n=0
+	read -r pid 2>/dev/null < "$RUN/pid"
+	while [ "$n" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+		sleep 1
+		n=$((n + 1))
+	done
+	# Gone means it left by itself; another one has already taken over.
+	read -r new 2>/dev/null < "$RUN/pid" && [ "$new" = "$pid" ] && find_hardware || return 0
+	set_pwm 255
+	restore_trips
+	rm -f "$RUN/pid"
+}
+
+if [ "$1" = release ]; then release; exit; fi
+trap load_config HUP
+if ! find_hardware; then
+	log 'Waiting for the fan driver'
+	until find_hardware; do sleep 2; done
+fi
+PARKED=
+publish
+# Nothing is ever written to it.
+rm -f "$RUN/wait"
+mkfifo "$RUN/wait" 2>/dev/null && exec 3<> "$RUN/wait"
+rm -f "$RUN/wait"
+# Trips still parked by a daemon that was killed
+while read -r trip temp; do PARKED="$PARKED $trip:$temp"; done 2>/dev/null < "$RUN/trips"
+rm -f "$RUN/request"
+read -r phase _ 2>/dev/null < "$RUN/state"
+case "$phase" in running|manual) state interrupted;; esac
+trap leave TERM INT
+recover
+load_config
+[ -n "$CURVE" ] || log 'No valid curve, running at full speed'
+log 'Stepless fan control started'
+
+while :; do
+	publish again
+	take_request
+	case "$REQUEST" in
+		calibrate) calibrate; SMOOTH= HELD=;;
+		output) manual "$VALUE"; SMOOTH= HELD=;;
+		cancel) state idle;;  # it replaced a request that was still waiting
+	esac
+	control
+	pause "$TICK"
+done

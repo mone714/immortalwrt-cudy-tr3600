@@ -1,0 +1,37 @@
+#!/bin/sh
+# Use this theme from the first start with it. Another theme chosen later stays,
+# as long as the firmware still has it.
+[ "$PKG_UPGRADE" != 1 ] || exit 0
+pages=/usr/share/ucode/luci/template/themes
+theme="$(uci -q get luci.main.mediaurlbase)"
+known="$(uci -q get luci.themes.fuckme)"
+argon="$(uci -q get luci.themes.Argon)"
+
+# Settings kept from a firmware whose look was part of Argon. If this is cut
+# short, the next start does it again: the old files go last.
+old=/www/luci-static/argon
+if [ ! -e "$pages/argon" ]; then
+	if [ -z "$known" ]; then
+		for dir in background branding; do
+			[ -d "$old/$dir" ] || continue
+			mkdir -p "/www/luci-static/fuckme/$dir" && cp -a "$old/$dir/." "/www/luci-static/fuckme/$dir/" || exit 1
+		done
+		if [ -f /etc/config/argon ]; then
+			# Before the fifth version Argon had its own colour and sign-in page.
+			if ! uci -q get system.@imm_init[0].tr3600_look >/dev/null; then
+				[ "$(uci -q get argon.@global[0].primary)" != '#5e72e4' ] || uci -q set argon.@global[0].primary='#2c2f34'
+				[ "$(uci -q get argon.@global[0].login_style)" != classic ] || uci -q set argon.@global[0].login_style=centered
+				uci -q commit argon
+			fi
+			mv /etc/config/argon /etc/config/fuckme || exit 1
+		fi
+		rm -rf /www/luci-static/argon
+	fi
+	uci -q delete luci.themes.Argon
+fi
+
+uci -q set luci.themes.fuckme=/luci-static/fuckme
+[ -e "$pages/${theme##*/}/header.ut" ] && { [ -n "$known" ] || [ -n "$argon" -a "$theme" != "$argon" ]; } ||
+	uci -q set luci.main.mediaurlbase=/luci-static/fuckme
+uci -q commit luci
+exit 0

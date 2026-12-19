@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+# Before this the settings of a first start are still being written.
+START=97
+
+start() {
+	local path
+	touch /var/run/tr3600-usb.ready
+	for path in /sys/class/net/*; do
+		/usr/libexec/rpcd/tr3600.usb auto "${path##*/}"
+	done
+}

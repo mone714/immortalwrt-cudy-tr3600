@@ -1,0 +1,8 @@
+{
+  "admin/home": {
+    "title": "首页",
+    "order": 1,
+    "action": { "type": "view", "path": "tr3600-home" },
+    "depends": { "acl": [ "luci-app-tr3600-home" ] }
+  }
+}
