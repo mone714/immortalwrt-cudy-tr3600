@@ -1,5 +1,6 @@
 name: 检查源码与配置
 # Unit tests plus a configuration check of every feature set. No firmware build.
+# A change of nothing but documents only gets the check for private data.
 on:
   push:
   pull_request:
@@ -10,19 +11,38 @@ jobs:
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - run: python3 scripts/audit_source.py
+      - name: 判断是否只改了文档
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        # Anything that cannot be compared, such as a new branch, counts as code.
+        run: |
+          code=true
+          if [ -n "$BASE" ] && git fetch -q --depth=1 origin "$BASE" &&
+            files=$(git diff --no-renames --name-only "$BASE" HEAD); then
+            echo "$files"
+            echo "$files" | grep -qvE '^$|^[^/]+\.md$|^docs/' || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - run: python3 -m unittest discover -s tests
+        if: steps.changes.outputs.code == 'true'
       # Used by the failover test, which takes about 8 minutes.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq bind9-dnsutils dnsmasq-base iproute2 iputils-ping nftables
-      - run: python3 scripts/audit_source.py
-      - run: python3 -m unittest discover -s tests
+        if: steps.changes.outputs.code == 'true'
       # The runner ignores SIGPIPE and its steps inherit that. The ping of a killed
       # daemon would then never end, unlike on the router.
       - run: sudo env --default-signal=PIPE sh tests/failover.sh
+        if: steps.changes.outputs.code == 'true'
   configuration:
     needs: tests
+    if: needs.tests.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:

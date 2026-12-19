@@ -168,7 +168,7 @@ python3 scripts/verify.py                                  # 校验固件并整�
 
 | 路径 | 内容 |
 | --- | --- |
-| `.github/workflows/` | `build.yml` 手动编译固件，`check.yml` 在推送时检查源码和配置 |
+| `.github/workflows/` | `build.yml` 手动编译固件，`check.yml` 在推送时检查源码和配置，只改文档时仅做隐私检查 |
 | `sources.json` | 基座、软件源和外部插件的固定提交 |
 | `config.seed`、`features.json` | 固件配置、可选插件清单 |
 | `patches/` | 设备支持和上面列出的修复；`patches/wed/` 仅在选择“网络加速”时使用 |
