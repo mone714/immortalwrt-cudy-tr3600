@@ -18,7 +18,9 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq bind9-dnsutils dnsmasq-base iproute2 iputils-ping nftables
       - run: python3 scripts/audit_source.py
       - run: python3 -m unittest discover -s tests
-      - run: sudo sh tests/failover.sh
+      # The runner ignores SIGPIPE and its steps inherit that. The ping of a killed
+      # daemon would then never end, unlike on the router.
+      - run: sudo env --default-signal=PIPE sh tests/failover.sh
   configuration:
     needs: tests
     runs-on: ubuntu-24.04
