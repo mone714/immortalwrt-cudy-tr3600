@@ -1,0 +1,30 @@
+Subject: mt76: fix the kernel warning on every 2.4 GHz scan
+
+Adds a patch to the base's mt76 package; see its own description.
+
+diff --git a/package/kernel/mt76/patches/101-wifi-mt76-scan-channel-14-without-HT.patch b/package/kernel/mt76/patches/101-wifi-mt76-scan-channel-14-without-HT.patch
+new file mode 100644
+--- /dev/null
++++ b/package/kernel/mt76/patches/101-wifi-mt76-scan-channel-14-without-HT.patch
+@@ -0,0 +1,21 @@
++Subject: wifi: mt76: switch to channel 14 without HT
++
++A scan visits every enabled channel with a 20 MHz HT definition. cfg80211
++regards channel 14 as valid without HT only, so each 2.4 GHz scan ended in a
++kernel warning with a stack trace at cfg80211_chandef_dfs_required(). The radio
++uses the same 20 MHz width in both cases.
++---
++--- a/mt76.h
+++++ b/mt76.h
++@@ -2034,7 +2034,10 @@ static inline bool
++ mt76_offchannel_chandef(struct mt76_phy *phy, struct ieee80211_channel *chan,
++ 			struct cfg80211_chan_def *chandef)
++ {
++-	cfg80211_chandef_create(chandef, chan, NL80211_CHAN_HT20);
+++	/* cfg80211 accepts channel 14 without HT only */
+++	cfg80211_chandef_create(chandef, chan,
+++				chan->center_freq == 2484 ? NL80211_CHAN_NO_HT :
+++							    NL80211_CHAN_HT20);
++ 	if (phy->main_chandef.chan != chan)
++ 		return true;
++ 

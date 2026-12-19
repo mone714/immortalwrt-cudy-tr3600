@@ -82,7 +82,7 @@ python3 scripts/verify.py                              # 校验固件并整理�
 | `.github/workflows/` | `build.yml` 手动编译固件，`check.yml` 在推送时检查源码和配置 |
 | `sources.json` | 基座、feeds 和外部插件的固定提交 |
 | `config.seed`、`features.json` | 固件配置、可选功能清单 |
-| `patches/` | TR3600 设备支持；`patches/luci/` 只修复 OpenClash 配置页保存、应用时的报错，其余与官方发布版相同；`patches/nas_luci/` 隐藏网络向导自带的首页，旧地址转到本固件的首页，并让网口配置页能把 USB 网卡和网线口一起用作 WAN（页面脚本由 `scripts/ports_page.py` 修改）；`patches/nas_packages/`、`patches/packages/` 让网络向导后台、usbmuxd 和 smartd 用到时才运行；`patches/wed/` 仅在选择“网络加速”时使用 |
+| `patches/` | TR3600 设备支持，以及消除扫描 2.4G 无线时内核报错的驱动修复；`patches/luci/` 只修复 OpenClash 配置页保存、应用时的报错，其余与官方发布版相同；`patches/nas_luci/` 隐藏网络向导自带的首页，旧地址转到本固件的首页，并让网口配置页能把 USB 网卡和网线口一起用作 WAN（页面脚本由 `scripts/ports_page.py` 修改）；`patches/nas_packages/`、`patches/packages/` 让网络向导后台、usbmuxd 和 smartd 用到时才运行；`patches/wed/` 仅在选择“网络加速”时使用 |
 | `files/` | 首次启动设置 |
 | `package/` | 首页、风扇、USB、WED 页面和 Meta 内核；`luci-theme-fuckme` 是默认主题，由 [Argon](https://github.com/jerrykuku/luci-theme-argon) 3.2.0 改成（Apache-2.0），文件和设置都用自己的名字，更新或安装 Argon 不会覆盖它。`css/base.css`、`css/admin.css` 来自 Argon，我们的样式写在 `css/fuckme.css`，外观参照 [MaoFan 主题](https://github.com/huladabang/luci-theme-maofan)。主色和登录页样式可在“系统 → fuckme 主题设置”里改。若在“备份与更新”里恢复第六版或更早的备份后界面变成 Bootstrap，运行 `uci set luci.themes.fuckme=/luci-static/fuckme; uci set luci.main.mediaurlbase=/luci-static/fuckme; uci commit luci` |
 | `tests/` | 单元测试：`python3 -m unittest discover -s tests`（首页后端的测试需要 `ucode`，可用环境变量 `UCODE` 指定，没有则跳过）；断网切换模拟（Linux，需 root）：`sudo sh tests/failover.sh` |
