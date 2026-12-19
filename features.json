@@ -1,7 +1,7 @@
 {
   "openclash": {
     "title": "OpenClash 代理（含 Meta 内核）",
-    "default": true,
+    "default": false,
     "packages": ["luci-app-openclash", "tr3600-mihomo"],
     "files": ["etc/init.d/openclash", "etc/openclash/core/clash_meta"]
   },
@@ -43,7 +43,7 @@
   },
   "quickstart": {
     "title": "网络向导（网口配置、磁盘阵列、S.M.A.R.T.）",
-    "default": true,
+    "default": false,
     "requires": ["istore"],
     "packages": ["luci-app-quickstart", "quickstart", "kmod-md-raid0", "kmod-md-raid1", "kmod-md-raid10", "kmod-md-raid456"],
     "files": ["usr/sbin/quickstart", "etc/init.d/quickstart", "usr/libexec/quickstart/idle-exit.sh", "usr/lib/lua/luci/controller/quickstart.lua", "www/luci-static/quickstart/index.js"]

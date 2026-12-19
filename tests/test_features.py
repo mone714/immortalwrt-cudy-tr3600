@@ -37,7 +37,7 @@ class Selection(unittest.TestCase):
         with self.assertRaises(ValueError):
             render(SEED, {'typo'})
         with self.assertRaises(RuntimeError):
-            selected(SEED.replace('CONFIG_PACKAGE_tr3600-mihomo=y', ''))
+            selected(render(SEED, {'openclash'}).replace('CONFIG_PACKAGE_tr3600-mihomo=y', ''))
         with self.assertRaises(RuntimeError):
             from_inputs('{"openclash": true}')
         self.assertEqual(leaked(set(), 'CONFIG_PACKAGE_zerotier=y'), ['zerotier'])
