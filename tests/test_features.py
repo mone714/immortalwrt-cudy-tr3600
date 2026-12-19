@@ -63,15 +63,12 @@ class OpenClash(unittest.TestCase):
                    for line in patch.read_text(encoding='utf-8').splitlines() if line.startswith('+++ ')]
         self.assertEqual(changed, ['+++ b/applications/luci-app-openclash/luasrc/view/openclash/config_merge_editor.htm'])
 
-    def test_a_palette_chosen_in_the_plugin_wins_over_the_theme(self):
-        folder = ROOT / 'package/luci-theme-fuckme/htdocs/luci-static/fuckme/css'
-        css = ''.join((folder / name).read_text(encoding='utf-8') for name in ('admin.css', 'fuckme.css'))
-        rules = [selector.strip().splitlines()[-1] for selector, body in re.findall(r'([^{}]+)\{([^{}]*)\}', css)
-                 if 'openclash' in selector and re.search(r'--(primary-color|bg-white|text-primary):', body)]
-        self.assertEqual(rules, ['html:not([data-plugin-colors]) [data-page^="admin-services-openclash"] .oc'])
-        header = (ROOT / 'package/luci-theme-fuckme/ucode/template/themes/fuckme/header.ut').read_text(encoding='utf-8')
-        self.assertIn("toggleAttribute('data-plugin-colors'", header)
-        self.assertNotIn('.dashboard-btn', css)
+    def test_the_theme_leaves_openclash_alone(self):
+        theme = ROOT / 'package/luci-theme-fuckme'
+        for path in (*theme.rglob('*.css'), *theme.rglob('*.ut'), *theme.rglob('*.js')):
+            text = path.read_text(encoding='utf-8').lower()
+            for word in ('openclash', '--oc-', 'oc-theme', 'data-plugin-colors', '.dashboard-btn'):
+                self.assertNotIn(word, text, path.name)
 
 
 class Sources(unittest.TestCase):

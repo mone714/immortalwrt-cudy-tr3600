@@ -10,7 +10,6 @@
   --ok-line: #b5e6c8;
   --ok-text: #197d42;
   --fill: var(--primary);
-  --plugin-primary: var(--primary);
   --tint: #f1f3f6;
   --tint-hover: #e6eaf0;
   --tint-text: var(--text-strong);
@@ -88,7 +87,6 @@
   --ok-text: #5fdc95;
   /* the dark shade the base sheets derives from the theme colour is made for links; as a surface it is too bright */
   --fill: color-mix(in srgb, var(--primary) 30%, #2a2f38);
-  --plugin-primary: #1a8ca1;
   --accent-text: #f4f6f9;
   --tint: #2a2f37;
   --tint-hover: #343a44;
@@ -168,7 +166,6 @@
     --ok-text: #5fdc95;
     /* the dark shade the base sheets derives from the theme colour is made for links; as a surface it is too bright */
     --fill: color-mix(in srgb, var(--primary) 30%, #2a2f38);
-    --plugin-primary: #1a8ca1;
     --accent-text: #f4f6f9;
     --tint: #2a2f37;
     --tint-hover: #343a44;
@@ -455,8 +452,7 @@ input[type="checkbox"]:checked { border-color: var(--fill); background-color: va
   #maincontent .container > .alert-message:has(> .right) > .right { grid-column: 1; grid-row: auto; margin-top: .5rem; text-align: start; }
 }
 
-/* Colours these plugins hard-code for a light page. OpenClash uses one colour for both fills and text. */
-[data-page^="admin-services-openclash"] { --primary: var(--plugin-primary); }
+/* Colours this plugin hard-codes for a light page. */
 #app #page .title, #app #page .desc { color: var(--text-strong) !important; }
 
 /* RAID, S.M.A.R.T. and port pages of the setup wizard: cards and spacing like everywhere else. */

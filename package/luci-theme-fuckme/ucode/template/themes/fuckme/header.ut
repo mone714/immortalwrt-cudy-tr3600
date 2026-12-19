@@ -54,20 +54,6 @@
 			sync();
 			new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-fuckme-mode'] });
 		})(document.documentElement, document.body);
-		// OpenClash has its own choice of colours. Leave them alone once one was made.
-		(function(root) {
-			function sync() {
-				var mode = null, name = null;
-				try {
-					mode = localStorage.getItem('oc-theme');
-					name = localStorage.getItem('oc-theme-name');
-				} catch (e) {}
-				name = root.dataset.ocTheme || name || 'classic';
-				root.toggleAttribute('data-plugin-colors', mode === 'dark' || mode === 'light' || name !== 'classic');
-			}
-			sync();
-			new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-darkmode', 'data-oc-theme'] });
-		})(document.documentElement);
 	</script>
 
 	<a class="skip-link" href="#maincontent">{{ _('Skip to content') }}</a>
