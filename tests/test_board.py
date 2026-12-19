@@ -849,8 +849,12 @@ json_get_var() { eval "$1=\$VALUE"; }
         release = self.release()
         self.settle()
         self.assertEqual(self.temps()[6], 95)
+        # Its ten seconds pass in no time here, so hold it until the daemon is gone.
+        release.send_signal(signal.SIGSTOP)
         self.daemon.send_signal(signal.SIGTERM)
-        self.drain(release, self.daemon)
+        self.drain(self.daemon)
+        release.send_signal(signal.SIGCONT)
+        self.drain(release)
         self.assertEqual((release.returncode, self.pwm(), self.temps()), (0, 83, self.TRIPS))
 
     def test_an_emptied_configuration_means_full_speed(self):
