@@ -67,7 +67,7 @@ on:
       release:
         description: 编译通过后发布到 Releases
         type: boolean
-        default: false
+        default: true
 permissions:
   contents: read
 jobs:

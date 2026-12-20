@@ -87,14 +87,14 @@
 
 1. 左侧点“编译 TR3600 固件”。
 2. 点右侧的 **Run workflow**，在弹出的清单里勾选想要的插件。
-3. 想把固件同时发布到自己仓库的 Releases，就勾选“编译通过后发布到 Releases”。
+3. “编译通过后发布到 Releases”默认勾选，编译好的固件会公开发布在自己仓库的 Releases 里；不想发布就取消勾选。
 4. 点绿色的 **Run workflow** 开始。页面没变化时刷新一下。
 
 完整编译需要较长时间，工作流的上限接近 6 小时，可以关掉网页等它跑完。
 
 ### 4. 下载固件
 
-点开这次运行，等状态变成绿色对勾，在页面底部的 **Artifacts** 下载 `tr3600-firmware-编号` 并解压：
+等这次运行变成绿色对勾，到自己仓库的 **Releases** 下载。没有勾选发布时，点开这次运行，在页面底部的 **Artifacts** 下载 `tr3600-firmware-编号` 并解压。里面的文件：
 
 | 文件 | 用途 |
 | --- | --- |
@@ -103,7 +103,7 @@
 | `SHA256SUMS` | 校验值 |
 | `features.txt` | 本次编译的插件清单 |
 
-Artifacts 保留 30 天，需要登录 GitHub 才能下载。
+Releases 里的固件一直保留，不用登录就能下载；Artifacts 只保留 30 天，需要登录 GitHub。
 
 ### 编译失败怎么办
 
@@ -123,6 +123,8 @@ gh workflow run build.yml -f openclash=true -f quickstart=true
 gh run watch
 gh run download
 ```
+
+不想发布到 Releases 时，给第一条命令加上 `-f release=false`。
 
 ## 刷入固件
 
