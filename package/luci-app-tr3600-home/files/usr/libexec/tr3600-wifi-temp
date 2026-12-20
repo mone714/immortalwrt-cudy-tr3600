@@ -18,7 +18,7 @@ values=
 for d in /sys/class/hwmon/hwmon*; do
 	name= value=
 	read -r name 2>/dev/null < "$d/name"
-	case "$name" in mt7996_*) ;; *) continue;; esac
+	case "$name" in mt7996_*|mt7915_*) ;; *) continue;; esac
 	read -r value 2>/dev/null < "$d/temp1_input"
 	[ -z "$value" ] || values="$values$name $value
 "

@@ -1,10 +1,15 @@
 #!/bin/sh
 # Only used to write the first /etc/config/system and /etc/config/wireless; names
 # set later stay. Both bands share one name, so devices choose the band themselves.
+. /lib/functions.sh
 . /lib/functions/uci-defaults.sh
 
+case "$(board_name)" in
+	cudy,tr3000-*) name=cudy-tr3000;;
+	*) name=cudy-tr3600;;
+esac
 board_config_update
-ucidef_set_hostname 'cudy-tr3600'
-ucidef_set_wireless all 'cudy-tr3600'
+ucidef_set_hostname "$name"
+ucidef_set_wireless all "$name"
 board_config_flush
 exit 0

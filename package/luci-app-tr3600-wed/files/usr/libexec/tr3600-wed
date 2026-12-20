@@ -1,28 +1,32 @@
 #!/bin/sh
-# Show and persist the mt7996e WED boot parameter. Never reloads the driver.
+# Show and persist the WED boot parameter of the Wi-Fi driver. Never reloads the driver.
 CONF=/etc/modules.conf
-PARAM=/sys/module/mt7996e/parameters/wed_enable
 DEBUG=/sys/kernel/debug
+# mt7915e drives the radio of the TR3000, mt7996e the one of the TR3600.
+for DRIVER in mt7915e mt7996e; do
+	PARAM=/sys/module/$DRIVER/parameters/wed_enable
+	[ ! -r "$PARAM" ] || break
+done
 fail() { echo "$*" >&2; exit 1; }
 
 configured() {
-	sed -n 's/^[ 	]*options[ 	]\{1,\}mt7996e[ 	]\{1,\}\(.*[ 	]\)\{0,1\}wed_enable=\([^ 	#]*\).*/\2/p' "$CONF" 2>/dev/null |
+	sed -n 's/^[ 	]*options[ 	]\{1,\}'"$DRIVER"'[ 	]\{1,\}\(.*[ 	]\)\{0,1\}wed_enable=\([^ 	#]*\).*/\2/p' "$CONF" 2>/dev/null |
 		tail -n 1 | grep -q '^[1Yy]$' && echo 1 || echo 0
 }
 
 apply() {
 	local temp
-	[ -r "$PARAM" ] || fail 'mt7996e 驱动未加载，无法设置 WED'
+	[ -r "$PARAM" ] || fail '无线驱动未加载，无法设置 WED'
 	temp=$(mktemp "$CONF.XXXXXX") || fail '无法写入配置'
 	trap 'rm -f "$temp"' EXIT
 	# Drop earlier WED settings, keep every other option and comment.
-	[ ! -f "$CONF" ] || awk '
-		/^[ \t]*options[ \t]+mt7996e([ \t]|$)/ {
+	[ ! -f "$CONF" ] || awk -v driver="$DRIVER" '
+		$1 == "options" && $2 == driver {
 			gsub(/[ \t]+wed_enable=[^ \t#]*/, "")
-			if ($0 ~ /^[ \t]*options[ \t]+mt7996e[ \t]*$/) next
+			if (NF == 2) next
 		}
 		{ print }' "$CONF" > "$temp" || fail '无法写入配置'
-	[ "$1" = 0 ] || echo 'options mt7996e wed_enable=1' >> "$temp"
+	[ "$1" = 0 ] || echo "options $DRIVER wed_enable=1" >> "$temp"
 	chmod 644 "$temp" && mv "$temp" "$CONF" || fail '无法写入配置'
 	logger -t tr3600-wed "WED after reboot: $1"
 }

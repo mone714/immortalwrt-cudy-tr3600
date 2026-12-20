@@ -1,0 +1,22 @@
+{
+  "tr3600": {
+    "name": "TR3600",
+    "title": "Cudy TR3600 v1（R126）",
+    "profile": "cudy_tr3600-v1",
+    "compatible": "cudy,tr3600-v1",
+    "image_limit_kib": 237824,
+    "packages": ["luci-app-tr3600-fan"],
+    "modules": ["mt7996e", "pwm-fan"],
+    "wed_patches": true
+  },
+  "tr3000": {
+    "name": "TR3000",
+    "title": "Cudy TR3000 v1 256 MB 版（R103）",
+    "profile": "cudy_tr3000-256mb-v1",
+    "compatible": "cudy,tr3000-256mb-v1",
+    "image_limit_kib": 235520,
+    "packages": [],
+    "modules": ["mt7915e"],
+    "wed_patches": false
+  }
+}

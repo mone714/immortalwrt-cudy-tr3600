@@ -388,11 +388,11 @@ function temperatures() {
 			put('cpu', `${path}/temp`);
 	// Only the RTL8221B of the WAN port has a sensor; the built-in LAN PHY has none.
 	put('ethernet', glob(`${NET}/eth*/phydev/hwmon/hwmon*/temp1_input`)[0]);
-	// mt7996_<phy>.<band>; this board wires band 0 to 2.4 GHz and band 1 to 5 GHz.
+	// mt7996_<phy>.<band> on the TR3600, mt7915_phy<band> on the TR3000; band 0 is 2.4 GHz, band 1 is 5 GHz.
 	for (let line in wifi_temperatures()) {
-		const wifi = match(line, /^mt7996_.*\.([01]) ([0-9]+)$/);
+		const wifi = match(line, /^mt79(96_.*\.|15_phy)([01]) ([0-9]+)$/);
 		if (wifi)
-			result[wifi[1] == '0' ? 'wifi_2g' : 'wifi_5g'] = int(wifi[2]) / 1000.0;
+			result[wifi[2] == '0' ? 'wifi_2g' : 'wifi_5g'] = int(wifi[3]) / 1000.0;
 	}
 	return result;
 }

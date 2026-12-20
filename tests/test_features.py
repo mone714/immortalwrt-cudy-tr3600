@@ -10,7 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from audit_source import PERSONAL, SECRETS, find
-from select_features import FEATURES, complete, defaults, from_inputs, leaked, render, selected
+from select_features import (BOARDS, FEATURES, board_from_inputs, board_options, complete, defaults, from_inputs, leaked,
+                             render, render_board, selected, selected_board)
 
 SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
@@ -44,13 +45,58 @@ class Selection(unittest.TestCase):
         self.assertEqual(leaked(set(), 'CONFIG_PACKAGE_zerotier=y'), ['zerotier'])
 
 
+class Router(unittest.TestCase):
+    def test_committed_seed_is_for_the_tr3600(self):
+        self.assertEqual(render_board(SEED, 'tr3600'), SEED)
+
+    def test_the_router_and_the_features_are_independent(self):
+        for board in BOARDS:
+            for chosen in (set(), defaults(), set(FEATURES)):
+                for seed in (render(render_board(SEED, board), chosen), render_board(render(SEED, chosen), board)):
+                    self.assertEqual((selected_board(seed), selected(seed)), (board, chosen))
+
+    def test_only_one_router_and_only_its_own_packages_are_enabled(self):
+        for board in BOARDS:
+            enabled = [line for line in render_board(SEED, board).splitlines() if '_DEVICE_' in line and line.endswith('=y')]
+            self.assertEqual(enabled, [f"CONFIG_{board_options(board)[0]}=y"])
+        self.assertNotIn('CONFIG_PACKAGE_luci-app-tr3600-fan=y', render_board(SEED, 'tr3000'))
+
+    def test_the_fan_is_the_only_thing_the_tr3000_does_without(self):
+        enabled = lambda board: {line for line in render_board(SEED, board).splitlines() if line.endswith('=y') and '_DEVICE_' not in line}
+        self.assertEqual(enabled('tr3600') - enabled('tr3000'), {'CONFIG_PACKAGE_luci-app-tr3600-fan=y'})
+        self.assertLessEqual(enabled('tr3000'), enabled('tr3600'))
+
+    def test_mistakes_are_reported(self):
+        with self.assertRaises(ValueError):
+            render_board(SEED, 'tr3000-128mb')
+        both = SEED.replace('# CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_tr3000-256mb-v1 is not set', 'CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_tr3000-256mb-v1=y')
+        for seed in (both, SEED.replace('CONFIG_PACKAGE_luci-app-tr3600-fan=y\n', ''), SEED.replace('tr3600-v1=y', 'tr3600-v1=n')):
+            with self.assertRaises(RuntimeError):
+                selected_board(seed)
+
+    def test_the_wed_port_is_for_the_tr3600_only(self):
+        from prepare import needs_wed_patches
+        self.assertEqual([needs_wed_patches(board, chosen) for board in ('tr3600', 'tr3000') for chosen in ({'acceleration'}, set())],
+                         [True, False, False, False])
+
+
 class Workflow(unittest.TestCase):
+    def test_form_offers_every_router(self):
+        text = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
+        options = re.search(r'^      board:\n(?:        .+\n)*?        options:\n((?:          - .+\n)+)', text, re.M).group(1)
+        self.assertEqual(re.findall(r'- (.+)', options), list(BOARDS))
+        for board in BOARDS:
+            self.assertEqual(board_from_inputs(json.dumps({'board': board})), board)
+        for inputs in ({}, {'board': 'tr3000-128mb'}):
+            with self.assertRaises(RuntimeError):
+                board_from_inputs(json.dumps(inputs))
+
     def test_form_matches_the_feature_list(self):
         text = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
         form = re.findall(r'^      (\w+):\n        description: (.+)\n        type: boolean\n        default: (\w+)$', text, re.M)
         expected = [(name, item['title'], str(item['default']).lower()) for name, item in FEATURES.items()]
         self.assertEqual([row for row in form if row[0] != 'release'], expected)
-        self.assertLessEqual(len(form), 25, 'GitHub accepts no more inputs')
+        self.assertLessEqual(len(form) + 1, 25, 'GitHub accepts no more inputs')
 
     def test_inputs_accept_booleans_and_strings(self):
         values = {name: 'false' for name in FEATURES}

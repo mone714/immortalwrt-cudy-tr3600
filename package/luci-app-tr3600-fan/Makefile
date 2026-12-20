@@ -11,7 +11,7 @@ define Package/luci-app-tr3600-fan
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Cudy TR3600 cooling fan control
-  DEPENDS:=+luci-base +rpcd +kmod-hwmon-pwmfan
+  DEPENDS:=+luci-base +rpcd +kmod-hwmon-pwmfan +luci-app-tr3600-home
   PKGARCH:=all
 endef
 
@@ -24,7 +24,7 @@ endef
 
 define Package/luci-app-tr3600-fan/install
 	$(CP) ./files/* $(1)/
-	chmod 0755 $(1)/usr/libexec/tr3600-fan $(1)/usr/libexec/tr3600-wifi-temp $(1)/etc/init.d/tr3600-fan
+	chmod 0755 $(1)/usr/libexec/tr3600-fan $(1)/etc/init.d/tr3600-fan
 	chmod 0755 $(1)/usr/libexec/rpcd/tr3600.fan
 endef
 

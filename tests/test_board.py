@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FAN = ROOT / 'package/luci-app-tr3600-fan/files'
+WIFI_TEMP = ROOT / 'package/luci-app-tr3600-home/files/usr/libexec/tr3600-wifi-temp'
 PATCH = (ROOT / 'patches/0001-mediatek-filogic-add-support-for-Cudy-TR3600-v1.patch').read_text()
 
 STORE = r'''#!/usr/bin/env python3
@@ -380,9 +381,9 @@ json_get_var() { eval "$1=\$VALUE"; }
         self.put('uptime', '1000.50 1')
         self.put('bin/ucode', f'#!{sys.executable}\nimport time; time.sleep(.5)')
         (self.root / 'bin/ucode').chmod(0o755)
-        for name, source in {'lib': 'usr/lib/tr3600-fan.sh', 'daemon': 'usr/libexec/tr3600-fan', 'wifi': 'usr/libexec/tr3600-wifi-temp',
+        for name, source in {'lib': 'usr/lib/tr3600-fan.sh', 'daemon': 'usr/libexec/tr3600-fan', 'wifi': None,
                              'plugin': 'usr/libexec/rpcd/tr3600.fan'}.items():
-            text = (FAN / source).read_text()
+            text = (WIFI_TEMP if name == 'wifi' else FAN / source).read_text()
             for old, new in {'/sys/class': '', '/usr/lib/tr3600-fan.sh': '/lib', '/var/run/tr3600-fan': '/run',
                              '/usr/libexec/tr3600-wifi-temp': '/wifi', '/var/run/tr3600-wifi-temp': '/wifi-values',
                              '/var/lock/tr3600-wifi-temp.lock': '/wifi-lock', '/proc/uptime': '/uptime',
@@ -667,6 +668,13 @@ json_get_var() { eval "$1=\$VALUE"; }
                 break
         else:
             self.fail('the new reading does not arrive')
+
+    def test_wifi_temperatures_of_both_routers_are_read(self):
+        for index, name in enumerate(('mt7996_phy0.1', 'mt7915_phy0', 'mt7915_phy1', 'nvme')):
+            self.put(f'hwmon/hwmon{index + 4}/name', name)
+            self.put(f'hwmon/hwmon{index + 4}/temp1_input', f'6{index}000')
+        subprocess.run([*self.SHELL, str(self.root / 'wifi'), 'read'], env=self.env, check=True)
+        self.assertEqual((self.root / 'wifi-values').read_text(), '1000\nmt7996_phy0.1 60000\nmt7915_phy0 61000\nmt7915_phy1 62000\n')
 
     def test_outside_changes_are_undone_and_nothing_else_is_written(self):
         self.start(65000)
@@ -966,6 +974,19 @@ json_get_var() { eval "$1=\$VALUE"; }
         self.assertIn(f'tr3600_fan.main.curve=38:0 {curve}', self.SHIPPED)
 
 
+class Names(unittest.TestCase):
+    def test_each_router_is_called_by_its_own_name(self):
+        script = (ROOT / 'files/etc/board.d/99-tr3600-names').read_text()
+        for compatible, name in {'cudy,tr3600-v1': 'cudy-tr3600', 'cudy,tr3000-256mb-v1': 'cudy-tr3000'}.items():
+            with tempfile.TemporaryDirectory() as folder:
+                library = Path(folder, 'functions.sh')
+                library.write_text(f'board_name() {{ echo {compatible}; }}\nboard_config_update() {{ :; }}\nboard_config_flush() {{ :; }}\n'
+                                   'ucidef_set_hostname() { echo "host $1"; }\nucidef_set_wireless() { echo "wifi $*"; }\n')
+                changed = script.replace('/lib/functions/uci-defaults.sh', str(library)).replace('/lib/functions.sh', str(library))
+                result = subprocess.run(['sh', '-c', changed], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, f'host {name}\nwifi all {name}\n')
+
+
 class DohDefault(unittest.TestCase):
     def test_is_disabled_once_and_never_again(self):
         script = (ROOT / 'files/etc/uci-defaults/99-tr3600').read_text()
@@ -987,14 +1008,15 @@ class DohDefault(unittest.TestCase):
 class Wed(unittest.TestCase):
     SCRIPT = (ROOT / 'package/luci-app-tr3600-wed/files/usr/libexec/tr3600-wed').read_text()
 
-    def run_calls(self, before, *calls, loaded=True):
+    def run_calls(self, before, *calls, loaded=True, driver='mt7996e'):
         with tempfile.TemporaryDirectory() as folder:
-            conf, param = Path(folder, 'modules.conf'), Path(folder, 'wed_enable')
+            conf, param = Path(folder, 'modules.conf'), Path(folder, 'module', driver, 'parameters/wed_enable')
             conf.write_text(before)
             if loaded:
+                param.parent.mkdir(parents=True)
                 param.write_text('N\n')
             script = (self.SCRIPT.replace('/etc/modules.conf', str(conf))
-                      .replace('/sys/module/mt7996e/parameters/wed_enable', str(param)))
+                      .replace('/sys/module', str(Path(folder, 'module'))))
             script = script[:script.index('case "$*" in')].replace('logger ', ': ')
             result = subprocess.run(['sh', '-c', script + '\n'.join(f'(apply {value}) || exit 1' for value in calls)
                                      + '\nconfigured'], capture_output=True, text=True)
@@ -1007,6 +1029,13 @@ class Wed(unittest.TestCase):
         self.assertEqual(result.stdout, '1\n')
         self.assertEqual(text, original + 'options mt7996e wed_enable=1\n')
         result, text = self.run_calls(text, 0)
+        self.assertEqual((result.stdout, text), ('0\n', original))
+
+    def test_the_driver_of_the_tr3000_is_switched(self):
+        original = 'options mt7996e foo=1\n'
+        result, text = self.run_calls(original, 1, driver='mt7915e')
+        self.assertEqual((result.stdout, text), ('1\n', original + 'options mt7915e wed_enable=1\n'))
+        result, text = self.run_calls(text, 0, driver='mt7915e')
         self.assertEqual((result.stdout, text), ('0\n', original))
 
     def test_mixed_line_is_understood(self):

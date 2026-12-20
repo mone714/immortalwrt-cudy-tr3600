@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check out the pinned ImmortalWrt base, port TR3600 onto it and configure it.
+"""Check out the pinned ImmortalWrt base, port TR3600 onto it and configure it for one router.
 
 Only prepares sources and .config under immortalwrt/; it compiles no firmware.
 """
@@ -11,16 +11,21 @@ from pathlib import Path
 
 from audit_source import audit
 from ports_page import patch as patch_ports_page
-from select_features import FEATURES, leaked, selected
+from select_features import BOARDS, FEATURES, leaked, selected, selected_board
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'immortalwrt'
 LOCK = json.loads((ROOT / 'sources.json').read_text())
-# The base's own patch directories; applied after everything already in there.
+# The base's own patch directories; applied after everything already in there. The
+# base supports WED on the TR3000 by itself, so these are for the TR3600 only.
 WED_PATCHES = {
     'kernel.patch': 'target/linux/mediatek/patches-6.18/999-tr3600-wed.patch',
     'mt76.patch': 'package/kernel/mt76/patches/999-tr3600-wed.patch',
 }
+
+
+def needs_wed_patches(board, chosen):
+    return 'acceleration' in chosen and BOARDS[board]['wed_patches']
 
 
 # The theme adds this file to the address of every page script. LuCI's own version and
@@ -100,10 +105,11 @@ def configure(seed, chosen):
 if __name__ == '__main__':
     audit(ROOT)
     seed = (ROOT / 'config.seed').read_text(encoding='utf-8')
-    chosen = selected(seed)
+    chosen, board = selected(seed), selected_board(seed)
+    print('Router:', BOARDS[board]['title'])
     print('Optional features:', ', '.join(name for name in FEATURES if name in chosen) or 'none', flush=True)
     checkout_base()
-    if 'acceleration' in chosen:
+    if needs_wed_patches(board, chosen):
         for name, target in WED_PATCHES.items():
             shutil.copyfile(ROOT / 'patches/wed' / name, SRC / target)
     install_feeds()

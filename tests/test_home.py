@@ -407,6 +407,11 @@ class Backend(unittest.TestCase):
         self.link('sys/class/net/eth0/phydev', 'sys/devices/mdio')
         self.assertEqual(self.run_steps()[0]['system']['temperatures'], {'cpu': 58.2, 'ethernet': 52.5, 'wifi_5g': 61})
 
+    def test_temperatures_of_the_tr3000(self):
+        # Its two bands are radios of their own.
+        self.write('var/run/tr3600-wifi-temp', '95\nmt7915_phy0 52000\nmt7915_phy1 57000\n')
+        self.assertEqual(self.run_steps()[0]['system']['temperatures'], {'wifi_2g': 52, 'wifi_5g': 57})
+
     def test_wifi_temperatures_come_from_their_own_reader(self):
         # Like the real one, which never waits for the radio.
         self.write('usr/libexec/tr3600-wifi-temp', '#!/bin/sh\necho "started $1" >> "${0%/usr/*}/started"\n')
@@ -746,6 +751,16 @@ class Page(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
+    def test_each_router_is_called_by_its_own_name(self):
+        page = (FILES / 'www/luci-static/resources/view/tr3600-home.js').read_text(encoding='utf-8')
+        self.assertIn('<b data-k="router_name"></b>', page)
+        lines = ''.join(re.findall(r'^\ttext\(ui\.(?:title|router_name), .+$', page, re.M))
+        models = ['Cudy TR3600 v1', 'Cudy TR3000 256MB v1', None]
+        code = f"""const ui = {{ title: 'title', router_name: 'router_name' }}; let shown; const text = (key, value) => shown.push(value);
+            console.log(JSON.stringify({json.dumps(models)}.map(model => {{ const system = {{ model }}; shown = []; {lines}; return shown; }})));"""
+        result = subprocess.run(['node', '-e', code], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), [['Cudy TR3600', 'TR3600'], ['Cudy TR3000 256MB', 'TR3000'], ['路由器', '路由器']])
+
     def test_rare_samples_still_give_a_speed(self):
         # With a huge table the router reads it less often.
         speeds = self.run_page('''const seen = [];
@@ -861,7 +876,7 @@ class Integration(unittest.TestCase):
         # v3 had the addresses of v2, so browsers went on showing the pages of v2
         with tempfile.TemporaryDirectory() as folder:
             copy = Path(folder)
-            for name in ('package', 'patches', 'files', 'scripts', 'sources.json', 'features.json', 'config.seed'):
+            for name in ('package', 'patches', 'files', 'scripts', 'sources.json', 'features.json', 'boards.json', 'config.seed'):
                 source = ROOT / name
                 (shutil.copytree if source.is_dir() else shutil.copyfile)(source, copy / name)
             script = 'import prepare; print(prepare.page_version())'

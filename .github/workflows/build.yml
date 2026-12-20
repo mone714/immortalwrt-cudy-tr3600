@@ -1,9 +1,17 @@
-name: 编译 TR3600 固件
-run-name: TR3600 固件 #${{ github.run_number }}
-# The inputs mirror features.json; tests/test_features.py keeps them in step.
+name: 编译固件
+run-name: ${{ inputs.board == 'tr3000' && 'TR3000' || 'TR3600' }} 固件 #${{ github.run_number }}
+# The inputs mirror boards.json and features.json; tests/test_features.py keeps them in step.
 on:
   workflow_dispatch:
     inputs:
+      board:
+        description: 路由器型号（tr3000 仅限 256 MB 版）
+        type: choice
+        required: true
+        default: tr3600
+        options:
+          - tr3600
+          - tr3000
       openclash:
         description: OpenClash 代理（含 Meta 内核）
         type: boolean
@@ -85,7 +93,7 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/select_features.py --inputs "$INPUTS" | tee features.txt
-          { echo '### 本次编译的可选插件'; cat features.txt; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '### 本次编译的机型和可选插件'; cat features.txt; } >> "$GITHUB_STEP_SUMMARY"
       - name: 准备编译环境
         # The runner's own toolkits leave too little space; a build takes about 25 to 35 GB.
         run: |
@@ -133,7 +141,7 @@ jobs:
           { echo '### SHA256'; echo '```'; grep sysupgrade dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tr3600-firmware-${{ github.run_number }}
+          name: ${{ inputs.board }}-firmware-${{ github.run_number }}
           path: dist
           if-no-files-found: error
           retention-days: 30
@@ -159,20 +167,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: tr3600-firmware-${{ github.run_number }}
+          name: ${{ inputs.board }}-firmware-${{ github.run_number }}
           path: dist
       - name: 核对哈希并发布
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           # A fork may have copied the tags of the repository it came from.
-          TAG: build-${{ github.run_number }}-${{ github.run_id }}
+          BOARD: ${{ inputs.board }}
+          TAG: ${{ inputs.board }}-build-${{ github.run_number }}-${{ github.run_id }}
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           {
-            echo '仅适用于 Cudy TR3600 v1（R126）。镜像内容已自动校验，尚未经过真机验证。'
+            echo '仅适用于下面写明的机型，不要刷到其他路由器。镜像内容已自动校验，尚未经过真机验证。'
             echo
             cat dist/features.txt
           } > notes.md
           gh release create "$TAG" dist/* --target "$GITHUB_SHA" --prerelease \
-            --title "TR3600 固件 #$GITHUB_RUN_NUMBER" --notes-file notes.md
+            --title "${BOARD^^} 固件 #$GITHUB_RUN_NUMBER" --notes-file notes.md

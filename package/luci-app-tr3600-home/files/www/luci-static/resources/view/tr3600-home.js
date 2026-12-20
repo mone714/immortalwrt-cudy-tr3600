@@ -64,7 +64,7 @@ const PAGE = `<p class="msg" data-k="wait" role="status"></p>
 <p class="bar" data-k="bar"><b data-k="state" role="status"></b><span>${icon('pc')}<span data-k="online"></span></span><span>${icon('clock')}已运行<span data-k="uptime"></span></span></p></div>
 <section class="p topo" data-k="topo"><svg class="w" data-k="svg" aria-hidden="true"></svg>
 <div class="up3">${node('wan', 'cable', '有线 WAN')}
-<div class="rt" data-k="router">${icon('router')}<b>TR3600</b><span data-k="address"></span></div>
+<div class="rt" data-k="router">${icon('router')}<b data-k="router_name"></b><span data-k="address"></span></div>
 ${node('usb', 'usb', 'USB 上网')}</div>
 <div class="gs" data-k="groups"></div><span class="chip" data-k="wanChip"></span><span class="chip" data-k="usbChip" title="USB 接口速率"></span>
 <p class="msg" data-k="msg" role="status"></p></section>
@@ -878,7 +878,8 @@ function share(label, value) {
 function updateCards() {
 	const { system, exit } = status, active = activeLine(), heat = system.temperatures;
 	const show = (key, shown) => root.querySelectorAll(`[data-r="${key}"]`).forEach(element => element.hidden = !shown);
-	text(ui.title, (system.model || 'TR3600').replace(/ v\d+$/, ''));
+	text(ui.title, (system.model || '路由器').replace(/ v\d+$/, ''));
+	text(ui.router_name, system.model?.match(/TR\d+/)?.[0] ?? '路由器');
 	text(ui.exit, exitName(active) + (active == 'usb' && modem() ? `（${modem()}）` : ''));
 	ui.exit.className = `pill ${active == 'off' ? 'bad' : active == 'usb' && status.wan.configured ? 'amb' : 'ok'}`;
 	text(ui.ipv4, exit?.address ?? '未获取');

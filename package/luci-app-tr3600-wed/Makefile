@@ -10,7 +10,7 @@ define Package/luci-app-tr3600-wed
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=Cudy TR3600 WED wireless offload switch
+  TITLE:=Cudy TR3600 and TR3000 WED wireless offload switch
   DEPENDS:=+luci-base +rpcd-mod-file +firewall4
   PKGARCH:=all
 endef
