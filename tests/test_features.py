@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from audit_source import PERSONAL, SECRETS, find
-from select_features import (BOARDS, FEATURES, board_from_inputs, board_options, complete, defaults, from_inputs, leaked,
+from select_features import (BOARDS, FEATURES, board_options, complete, defaults, from_inputs, leaked,
                              render, render_board, selected, selected_board)
 
 SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
@@ -81,22 +81,25 @@ class Router(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def test_form_offers_every_router(self):
-        text = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
-        options = re.search(r'^      board:\n(?:        .+\n)*?        options:\n((?:          - .+\n)+)', text, re.M).group(1)
-        self.assertEqual(re.findall(r'- (.+)', options), list(BOARDS))
-        for board in BOARDS:
-            self.assertEqual(board_from_inputs(json.dumps({'board': board})), board)
-        for inputs in ({}, {'board': 'tr3000-128mb'}):
-            with self.assertRaises(RuntimeError):
-                board_from_inputs(json.dumps(inputs))
+    FOLDER = ROOT / '.github/workflows'
+    FORMS = {'tr3600': 'build.yml', 'tr3000': 'build-tr3000.yml'}
 
-    def test_form_matches_the_feature_list(self):
-        text = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
-        form = re.findall(r'^      (\w+):\n        description: (.+)\n        type: boolean\n        default: (\w+)$', text, re.M)
+    def test_every_router_has_a_workflow_of_its_own(self):
+        self.assertEqual(self.FORMS.keys(), BOARDS.keys())
+        self.assertEqual({path.name for path in self.FOLDER.iterdir()}, set(self.FORMS.values()))
+        for board, name in self.FORMS.items():
+            text = (self.FOLDER / name).read_text(encoding='utf-8')
+            self.assertRegex(text, f'^name: 编译 {BOARDS[board]["name"]} 固件')
+            self.assertIn(f"|| '{board}' }}}}" if name == 'build.yml' else f'      board: {board}\n', text)
+
+    def test_forms_match_the_feature_list(self):
         expected = [(name, item['title'], str(item['default']).lower()) for name, item in FEATURES.items()]
-        self.assertEqual([row for row in form if row[0] != 'release'], expected)
-        self.assertLessEqual(len(form) + 1, 25, 'GitHub accepts no more inputs')
+        for name in self.FORMS.values():
+            text = (self.FOLDER / name).read_text(encoding='utf-8')
+            form = re.findall(r'^      (\w+):\n        description: (.+)\n        type: boolean\n        default: (\w+)$', text, re.M)
+            self.assertEqual([row for row in form if row[0] != 'release'], expected, name)
+            self.assertIn('release', [row[0] for row in form], name)
+            self.assertLessEqual(len(form), 25, 'GitHub accepts no more inputs')
 
     def test_inputs_accept_booleans_and_strings(self):
         values = {name: 'false' for name in FEATURES}

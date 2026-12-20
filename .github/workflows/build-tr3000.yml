@@ -1,0 +1,82 @@
+name: 编译 TR3000 固件（256 MB 版）
+run-name: TR3000 固件 #${{ github.run_number }}
+# Only the form; the steps are those of build.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      openclash:
+        description: OpenClash 代理（含 Meta 内核）
+        type: boolean
+        default: false
+      tailscale:
+        description: Tailscale 异地组网
+        type: boolean
+        default: false
+      zerotier:
+        description: ZeroTier 异地组网
+        type: boolean
+        default: false
+      wireguard:
+        description: WireGuard VPN
+        type: boolean
+        default: false
+      adguardhome:
+        description: AdGuard Home 去广告
+        type: boolean
+        default: false
+      https_dns_proxy:
+        description: HTTPS DNS 代理
+        type: boolean
+        default: false
+      istore:
+        description: iStore 应用商店（网络向导需要它）
+        type: boolean
+        default: true
+      quickstart:
+        description: 网络向导（网口配置、磁盘阵列、S.M.A.R.T.）
+        type: boolean
+        default: false
+      run_installer:
+        description: Run 安装器（安装 .run 软件包）
+        type: boolean
+        default: true
+      usb_modem:
+        description: USB 上网（中兴 F40 / F50 Pro、手机共享、USB 网卡）与断网自动切换
+        type: boolean
+        default: true
+      diskman:
+        description: 磁盘管理
+        type: boolean
+        default: true
+      filemanager:
+        description: 文件管理器
+        type: boolean
+        default: true
+      ttyd:
+        description: 网页终端
+        type: boolean
+        default: true
+      samba:
+        description: Samba 文件共享
+        type: boolean
+        default: false
+      acceleration:
+        description: 网络加速（WED 无线硬件加速，实验性）
+        type: boolean
+        default: false
+      release:
+        description: 编译通过后发布到 Releases
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  firmware:
+    name: TR3000
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      board: tr3000
+      features: ${{ toJSON(inputs) }}
+      release: ${{ inputs.release }}

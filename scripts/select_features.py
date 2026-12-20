@@ -102,13 +102,6 @@ def from_inputs(text):
     return {name for name in FEATURES if str(inputs[name]).lower() == 'true'}
 
 
-def board_from_inputs(text):
-    board = json.loads(text).get('board')
-    if board not in BOARDS:
-        raise RuntimeError(f'Workflow input names no known router: {board}')
-    return board
-
-
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--board', choices=BOARDS, help='router to build for; the one in config.seed if left out')
@@ -125,8 +118,7 @@ if __name__ == '__main__':
     if not args.show:
         chosen = (from_inputs(args.inputs) if args.inputs else set(FEATURES) if args.all
                   else set(args.only) if args.only is not None else defaults())
-        board = args.board or (board_from_inputs(args.inputs) if args.inputs else selected_board(seed))
-        seed = render_board(render(seed, chosen), board)
+        seed = render_board(render(seed, chosen), args.board or selected_board(seed))
         path.write_text(seed, encoding='utf-8')
     current = selected(seed)
     print(f"机型：{BOARDS[selected_board(seed)]['title']}\n")

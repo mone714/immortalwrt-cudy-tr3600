@@ -1,6 +1,6 @@
 # Cudy TR3600 与 TR3000 固件（基于 ImmortalWrt）
 
-同一套源码支持两个机型，编译时选择其中一个。TR3600 官方仓库还没有支持，本仓库补齐了硬件适配；TR3000 直接使用 ImmortalWrt 自带的硬件支持。两者共用首页、USB 上网、主题和可选插件。
+同一套源码支持两个机型，各有一个编译工作流，只编译自己需要的那个。TR3600 官方仓库还没有支持，本仓库补齐了硬件适配；TR3000 直接使用 ImmortalWrt 自带的硬件支持。两者共用首页、USB 上网、主题和可选插件。
 
 **想要自己的固件，不用准备编译电脑**：fork 本仓库，在 Actions 里勾选插件，编译完直接下载。步骤见[用 GitHub Actions 编译](#用-github-actions-编译)。
 
@@ -11,7 +11,7 @@
 | 网口 | 2.5G WAN，2.5G LAN | 2.5G WAN，1G LAN |
 | 风扇控制 | 有 | 没有 |
 | 默认 Wi‑Fi 名称 | `cudy-tr3600` | `cudy-tr3000` |
-| 编译时的机型参数 | `tr3600` | `tr3000` |
+| 编译工作流 | 编译 TR3600 固件 | 编译 TR3000 固件（256 MB 版） |
 
 两个机型都使用 ImmortalWrt master `78eb1c4`、内核 6.18.67。管理地址是 `192.168.10.1`，没有初始密码；默认 Wi‑Fi 的 2.4G 和 5G 同名，**没有密码**。
 
@@ -94,8 +94,8 @@
 
 ### 3. 选择机型和插件并开始编译
 
-1. 左侧点“编译固件”。
-2. 点右侧的 **Run workflow**，先选路由器型号，再勾选想要的插件。一次编译一个机型，两个都要就运行两次。
+1. 左侧点自己机型的工作流：“编译 TR3600 固件”或“编译 TR3000 固件（256 MB 版）”。两者互不影响，不会多编译另一个机型。
+2. 点右侧的 **Run workflow**，在弹出的清单里勾选想要的插件。
 3. “编译通过后发布到 Releases”默认勾选，编译好的固件会公开发布在自己仓库的 Releases 里；不想发布就取消勾选。
 4. 点绿色的 **Run workflow** 开始。页面没变化时刷新一下。
 
@@ -127,12 +127,13 @@ Releases 里的固件一直保留，不用登录就能下载；Artifacts 只保�
 装好 [GitHub CLI](https://cli.github.com/) 后，可以在自己仓库的目录里运行：
 
 ```sh
-gh workflow run build.yml -f board=tr3000 -f openclash=true -f quickstart=true
+gh workflow run build.yml -f openclash=true -f quickstart=true         # TR3600
+gh workflow run build-tr3000.yml -f openclash=true -f quickstart=true  # TR3000
 gh run watch
 gh run download
 ```
 
-不想发布到 Releases 时，给第一条命令加上 `-f release=false`。
+两条编译命令按机型选一条。不想发布到 Releases 时，给它加上 `-f release=false`。
 
 ## 刷入固件
 
@@ -181,7 +182,7 @@ python3 scripts/verify.py                                  # 校验固件并整�
 
 | 路径 | 内容 |
 | --- | --- |
-| `.github/workflows/` | `build.yml` 手动编译固件 |
+| `.github/workflows/` | `build.yml` 编译 TR3600，也包含全部编译步骤；`build-tr3000.yml` 是 TR3000 的入口，调用前者 |
 | `sources.json` | 基座、软件源和外部插件的固定提交 |
 | `config.seed`、`features.json`、`boards.json` | 固件配置、可选插件清单、支持的机型 |
 | `patches/` | 设备支持和上面列出的修复；`patches/wed/` 仅在为 TR3600 选择“网络加速”时使用 |
@@ -190,9 +191,9 @@ python3 scripts/verify.py                                  # 校验固件并整�
 | `scripts/` | 选择插件、准备源码、检查隐私、校验固件 |
 | `tests/` | 单元测试：`python3 -m unittest discover -s tests`；断网切换模拟（Linux）：`sudo sh tests/failover.sh` |
 
-**添加清单以外的软件**：在 `features.json` 里照样添一项，把同样的选项写进 `.github/workflows/build.yml`，再运行 `python3 scripts/select_features.py`；软件不在已有的软件源里时，还要在 `sources.json` 的 `extra_feeds` 里加上它的仓库，并在 `config.seed` 里仿照现有几行写上 `# CONFIG_FEED_名称 is not set`。`python3 -m unittest discover -s tests` 会检查几处是否一致。
+**添加清单以外的软件**：在 `features.json` 里照样添一项，把同样的选项写进 `.github/workflows/` 的两个工作流，再运行 `python3 scripts/select_features.py`；软件不在已有的软件源里时，还要在 `sources.json` 的 `extra_feeds` 里加上它的仓库，并在 `config.seed` 里仿照现有几行写上 `# CONFIG_FEED_名称 is not set`。`python3 -m unittest discover -s tests` 会检查几处是否一致。
 
-**添加机型**：ImmortalWrt 已经支持的 MediaTek Filogic 机型，在 `boards.json` 和 `build.yml` 的机型选项里各添一项，再运行 `python3 scripts/select_features.py`；默认名称在 `files/etc/board.d/99-tr3600-names`，首页的温度和网口名称要按硬件核对。
+**添加机型**：ImmortalWrt 已经支持的 MediaTek Filogic 机型，在 `boards.json` 里添一项，仿照 `build-tr3000.yml` 加一个工作流并登记到 `tests/test_features.py`，再运行 `python3 scripts/select_features.py`；默认名称在 `files/etc/board.d/99-tr3600-names`，首页的温度和网口名称要按硬件核对。
 
 **升级基座**：修改 `sources.json` 里的提交和 `revision`，再运行 `prepare.py`；补丁冲突或配置丢失时它会直接报错。
 
