@@ -182,12 +182,24 @@ jobs:
           GH_REPO: ${{ github.repository }}
           # A fork may have copied the tags of the repository it came from.
           TAG: ${{ env.BOARD }}-build-${{ github.run_number }}-${{ github.run_id }}
+          MAIN: ${{ github.event.repository.default_branch }}
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
+          # The token may not tag a commit whose workflows differ from the default branch,
+          # which happens when they are changed during a build.
+          workflows() { gh api "repos/$GH_REPO/contents/.github/workflows?ref=$1" --jq '.[] | .name + " " + .sha'; }
+          built=$(workflows "$GITHUB_SHA")
+          current=$(workflows "$MAIN")
+          target=$GITHUB_SHA
+          [ "$built" = "$current" ] || target=$MAIN
           {
             echo '仅适用于下面写明的机型，不要刷到其他路由器。镜像内容已自动校验，尚未经过真机验证。'
             echo
             cat dist/features.txt
+            echo
+            echo "编译所用的源码提交：$GITHUB_SHA"
+            [ "$target" = "$GITHUB_SHA" ] ||
+              echo '编译期间仓库的工作流有改动，所以本页的标签和“Source code”压缩包对应较新的提交，源码请以上面的提交为准。'
           } > notes.md
-          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --prerelease \
+          gh release create "$TAG" dist/* --target "$target" --prerelease \
             --title "${BOARD^^} 固件 #$GITHUB_RUN_NUMBER" --notes-file notes.md

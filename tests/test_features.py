@@ -1,8 +1,11 @@
 """The feature list, config.seed, workflow form and package sources must agree."""
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -100,6 +103,36 @@ class Workflow(unittest.TestCase):
             self.assertEqual([row for row in form if row[0] != 'release'], expected, name)
             self.assertIn('release', [row[0] for row in form], name)
             self.assertLessEqual(len(form), 25, 'GitHub accepts no more inputs')
+
+    def test_release_is_tagged_where_the_token_may_tag(self):
+        text = (self.FOLDER / 'build.yml').read_text(encoding='utf-8')
+        script = textwrap.dedent(text[text.index('        run: |\n          (cd dist') + len('        run: |\n'):])
+        # The shell of macOS knows neither ${x^^} nor sha256sum.
+        script = script.replace('${BOARD^^}', '$BOARD')
+        stub = """#!/bin/sh
+[ "$1" = api ] || { printf '%s\\n' "$@" > created; exit 0; }
+[ -z "$BROKEN" ] || exit 1
+case "$2" in *ref=abc) echo "build.yml $BUILT" ;; *ref=main) echo 'build.yml 2' ;; esac
+"""
+        for built, broken, target in (('2', '', 'abc'), ('1', '', 'main'), ('2', '1', None)):
+            with self.subTest(built=built, broken=broken), tempfile.TemporaryDirectory() as folder:
+                Path(folder, 'dist').mkdir()
+                Path(folder, 'dist/features.txt').write_text('- [x] OpenClash\n', encoding='utf-8')
+                for name, body in (('gh', stub), ('sha256sum', '#!/bin/sh\n')):
+                    Path(folder, name).write_text(body)
+                    Path(folder, name).chmod(0o755)
+                result = subprocess.run(['bash', '-e', '-c', script], cwd=folder, capture_output=True, text=True, env={
+                    **os.environ, 'PATH': folder + ':' + os.environ['PATH'], 'BUILT': built, 'BROKEN': broken,
+                    'BOARD': 'tr3000', 'TAG': 't', 'MAIN': 'main', 'GH_REPO': 'o/r', 'GITHUB_SHA': 'abc', 'GITHUB_RUN_NUMBER': '7'})
+                self.assertEqual(result.returncode, 0 if target else 1, result.stderr)
+                if not target:
+                    self.assertFalse(Path(folder, 'created').exists())
+                    continue
+                made = Path(folder, 'created').read_text(encoding='utf-8').splitlines()
+                self.assertEqual(made[made.index('--target') + 1], target)
+                notes = Path(folder, 'notes.md').read_text(encoding='utf-8')
+                self.assertIn('源码提交：abc', notes)
+                self.assertEqual('较新的提交' in notes, target == 'main')
 
     def test_inputs_accept_booleans_and_strings(self):
         values = {name: 'false' for name in FEATURES}
