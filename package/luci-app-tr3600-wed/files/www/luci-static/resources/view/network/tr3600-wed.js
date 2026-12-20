@@ -55,8 +55,8 @@ return view.extend({
 		return E('div', {}, [
 			E('h2', {}, '网络加速'),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, 'WED 无线硬件加速（实验性）'),
-				E('p', {}, '让 Wi‑Fi 流量也走 MediaTek 硬件转发，降低 CPU 占用。此功能尚未在真机上验证；如启用后无线异常，请用网线进入本页关闭并重启。'),
+				E('h3', {}, 'WED 无线硬件加速'),
+				E('p', {}, '让 Wi‑Fi 流量也走 MediaTek 硬件转发，降低 CPU 占用。TR3000 默认开启；TR3600 默认关闭，属于实验功能。如启用后无线异常，请用网线进入本页关闭并重启。'),
 				body,
 				E('p', {}, [button, ' ', E('a', { 'class': 'cbi-button cbi-button-action', href: L.url('admin', 'system', 'reboot') }, '前往重启')])
 			]),

@@ -1008,20 +1008,26 @@ class DohDefault(unittest.TestCase):
 class Wed(unittest.TestCase):
     SCRIPT = (ROOT / 'package/luci-app-tr3600-wed/files/usr/libexec/tr3600-wed').read_text()
 
-    def run_calls(self, before, *calls, loaded=True, driver='mt7996e'):
+    def run_calls(self, before, *calls, loaded=True, driver='mt7996e', load=None):
         with tempfile.TemporaryDirectory() as folder:
             conf, param = Path(folder, 'modules.conf'), Path(folder, 'module', driver, 'parameters/wed_enable')
             conf.write_text(before)
+            preset = Path(folder, 'modules.d', driver)
+            if load is not None:
+                preset.parent.mkdir()
+                preset.write_text(load)
             if loaded:
                 param.parent.mkdir(parents=True)
                 param.write_text('N\n')
-            script = (self.SCRIPT.replace('/etc/modules.conf', str(conf))
+            # GNU and busybox sed take -i alone, the sed of macOS does not.
+            script = (self.SCRIPT.replace('/etc/modules.conf', str(conf)).replace('/etc/modules.d', str(preset.parent))
+                      .replace('sed -i ', "sed -i '' " if sys.platform == 'darwin' else 'sed -i ')
                       .replace('/sys/module', str(Path(folder, 'module'))))
             script = script[:script.index('case "$*" in')].replace('logger ', ': ')
             result = subprocess.run(['sh', '-c', script + '\n'.join(f'(apply {value}) || exit 1' for value in calls)
                                      + '\nconfigured'], capture_output=True, text=True)
             self.assertEqual([path.name for path in Path(folder).iterdir() if path.name.startswith('modules.conf.')], [])
-            return result, conf.read_text()
+            return result, conf.read_text() if load is None else (conf.read_text(), preset.read_text())
 
     def test_switch_keeps_other_options(self):
         original = '# comment\noptions cfg80211 ieee80211_regdom=00\noptions mt7996e foo=1\n'
@@ -1037,6 +1043,15 @@ class Wed(unittest.TestCase):
         self.assertEqual((result.stdout, text), ('1\n', original + 'options mt7915e wed_enable=1\n'))
         result, text = self.run_calls(text, 0, driver='mt7915e')
         self.assertEqual((result.stdout, text), ('0\n', original))
+
+    def test_the_preset_of_the_base_system_is_changed_in_place(self):
+        shipped = 'mt7915e wed_enable=Y\n'
+        for calls, value, kept in (((), '1\n', shipped), ((0,), '0\n', 'mt7915e wed_enable=0\n'),
+                                   ((0, 1), '1\n', 'mt7915e wed_enable=1\n')):
+            result, (conf, load) = self.run_calls('# mine\n', *calls, driver='mt7915e', load=shipped)
+            self.assertEqual((result.stdout, conf, load), (value, '# mine\n', kept), result.stderr)
+        keep = ROOT / 'package/luci-app-tr3600-wed/files/lib/upgrade/keep.d/luci-app-tr3600-wed'
+        self.assertEqual(keep.read_text(), '/etc/modules.d/mt7915e\n')
 
     def test_mixed_line_is_understood(self):
         result, _ = self.run_calls('options mt7996e foo=1 wed_enable=1\n')

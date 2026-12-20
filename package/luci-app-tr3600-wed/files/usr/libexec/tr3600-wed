@@ -7,9 +7,18 @@ for DRIVER in mt7915e mt7996e; do
 	PARAM=/sys/module/$DRIVER/parameters/wed_enable
 	[ ! -r "$PARAM" ] || break
 done
+# ImmortalWrt turns WED on for mt7915e here. The loader reads this after modules.conf, so
+# it decides; keep.d carries the file over an upgrade.
+LOAD=/etc/modules.d/$DRIVER
 fail() { echo "$*" >&2; exit 1; }
 
+preset() { grep -q "^$DRIVER[ 	].*wed_enable=" "$LOAD" 2>/dev/null; }
+
 configured() {
+	if preset; then
+		grep -q "^$DRIVER[ 	].*wed_enable=[1Yy]" "$LOAD" && echo 1 || echo 0
+		return
+	fi
 	sed -n 's/^[ 	]*options[ 	]\{1,\}'"$DRIVER"'[ 	]\{1,\}\(.*[ 	]\)\{0,1\}wed_enable=\([^ 	#]*\).*/\2/p' "$CONF" 2>/dev/null |
 		tail -n 1 | grep -q '^[1Yy]$' && echo 1 || echo 0
 }
@@ -17,6 +26,11 @@ configured() {
 apply() {
 	local temp
 	[ -r "$PARAM" ] || fail '无线驱动未加载，无法设置 WED'
+	if preset; then
+		sed -i "/^$DRIVER[ 	]/s/wed_enable=[^ 	]*/wed_enable=$1/" "$LOAD" || fail '无法写入配置'
+		logger -t tr3600-wed "WED after reboot: $1"
+		return
+	fi
 	temp=$(mktemp "$CONF.XXXXXX") || fail '无法写入配置'
 	trap 'rm -f "$temp"' EXIT
 	# Drop earlier WED settings, keep every other option and comment.
