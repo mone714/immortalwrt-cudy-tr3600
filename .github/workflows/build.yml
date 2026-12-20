@@ -193,7 +193,9 @@ jobs:
           target=$GITHUB_SHA
           [ "$built" = "$current" ] || target=$MAIN
           {
-            echo '仅适用于下面写明的机型，不要刷到其他路由器。镜像内容已自动校验，尚未经过真机验证。'
+            echo '仅适用于下面写明的机型，不要刷到其他路由器。'
+            echo
+            echo '本项目的 TR3600 和 TR3000 固件已经过真机测试，连续运行一晚，非常稳定。本次编译的镜像已自动校验内容，没有再单独刷机。'
             echo
             cat dist/features.txt
             echo
