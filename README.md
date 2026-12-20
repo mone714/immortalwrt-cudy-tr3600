@@ -99,7 +99,6 @@
 | 文件 | 用途 |
 | --- | --- |
 | `*-squashfs-sysupgrade.bin` | **刷机用的固件** |
-| `*-initramfs-kernel.bin` | 只在内存里运行的系统，用于救砖和调试 |
 | `SHA256SUMS` | 校验值 |
 | `features.txt` | 本次编译的插件清单 |
 

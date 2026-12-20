@@ -132,6 +132,7 @@ if __name__ == '__main__':
     chosen = selected(seed)
     image = only(f'*{BOARD}-squashfs-sysupgrade.bin')
     manifest = only(f'*{BOARD}*.manifest')
+    require(not list(TARGET.glob('*initramfs*')), 'an image that only runs from memory was built as well')
     work, dist = ROOT / 'audit', ROOT / 'dist'
     for folder in (work, dist):
         shutil.rmtree(folder, ignore_errors=True)
@@ -143,7 +144,7 @@ if __name__ == '__main__':
     check_private(rootfs)
     for name, target in WED_PATCHES.items():
         require((SRC / target).exists() == ('acceleration' in chosen), f'WED {name} does not match the selection')
-    for path in [image, manifest, ROOT / 'config.seed', *TARGET.glob(f'*{BOARD}-initramfs*')]:
+    for path in [image, manifest, ROOT / 'config.seed']:
         shutil.copyfile(path, dist / path.name)
     (dist / 'verification.json').write_text(json.dumps({
         'base': json.loads((ROOT / 'sources.json').read_text())['immortalwrt'],
