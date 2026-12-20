@@ -89,7 +89,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual({path.name for path in self.FOLDER.iterdir()}, set(self.FORMS.values()))
         for board, name in self.FORMS.items():
             text = (self.FOLDER / name).read_text(encoding='utf-8')
-            self.assertRegex(text, f'^name: 编译 {BOARDS[board]["name"]} 固件')
+            self.assertTrue(text.startswith(f'name: build cudy-{board}\n'))
             self.assertIn(f"|| '{board}' }}}}" if name == 'build.yml' else f'      board: {board}\n', text)
 
     def test_forms_match_the_feature_list(self):

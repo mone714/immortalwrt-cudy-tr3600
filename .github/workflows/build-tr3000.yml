@@ -1,4 +1,4 @@
-name: 编译 TR3000 固件（256 MB 版）
+name: build cudy-tr3000
 run-name: TR3000 固件 #${{ github.run_number }}
 # Only the form; the steps are those of build.yml.
 on:

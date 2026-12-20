@@ -1,4 +1,4 @@
-name: 编译 TR3600 固件
+name: build cudy-tr3600
 run-name: TR3600 固件 #${{ github.run_number }}
 # Builds the TR3600 when started by hand. build-tr3000.yml calls it for the TR3000, so
 # the steps exist once. Both forms mirror features.json; tests/test_features.py checks that.
