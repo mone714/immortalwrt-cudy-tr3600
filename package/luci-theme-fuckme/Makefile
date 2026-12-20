@@ -7,12 +7,12 @@
 
 include $(TOPDIR)/rules.mk
 
-LUCI_TITLE:=fuckme theme for LuCI, based on Argon
+LUCI_TITLE:=fuckme theme for LuCI
 LUCI_DEPENDS:=+wget-any +jsonfilter +ucode-mod-math
 LUCI_BASENAME:=fuckme-config
 
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
 PKG_LICENSE:=Apache-2.0 MIT
 

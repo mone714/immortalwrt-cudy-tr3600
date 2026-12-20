@@ -25,7 +25,7 @@
 
 				<span class="footer-separator">|</span>
 
-				<a href="https://github.com/jerrykuku/luci-theme-argon" target="_blank">fuckme {# vPKG_VERSION #} (Argon)</a>
+				<span>fuckme {# vPKG_VERSION #}</span>
 
 				<span class="footer-separator">|</span>
 

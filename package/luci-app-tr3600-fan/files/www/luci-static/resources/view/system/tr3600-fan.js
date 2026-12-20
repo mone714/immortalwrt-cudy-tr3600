@@ -87,7 +87,7 @@ return view.extend({
 	render: function(data) {
 		if (data) return this.page(data);
 		var page = this.page, waiting = E('div', {}, [
-			E('h2', {}, '散热风扇控制'),
+			E('h2', {}, '风扇控制'),
 			E('div', { 'class': 'cbi-section' }, E('p', { role: 'status' }, '暂时读不到风扇状态，正在重试。'))
 		]);
 		var retry = function() {
@@ -371,7 +371,7 @@ return view.extend({
 
 		return E('div', {}, [
 			E('style', {}, css),
-			E('h2', {}, '散热风扇控制'),
+			E('h2', {}, '风扇控制'),
 			E('div', { 'class': 'cbi-section' }, [E('h3', {}, '实时状态'), summary, freshness]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, '转速曲线'), presets, chart, captions,
