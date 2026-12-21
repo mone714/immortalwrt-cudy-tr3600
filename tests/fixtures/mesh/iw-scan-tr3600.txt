@@ -1,0 +1,47 @@
+BSS @MAC1@(on phy0.1-ap0)
+	last seen: 1234.567s [boottime]
+	TSF: 98765432 usec (0d, 00:01:38)
+	freq: 5180.0
+	beacon interval: 100 TUs
+	capability: ESS SpectrumMgmt (0x0101)
+	signal: -48.00 dBm
+	last seen: 120 ms ago
+	Information elements from Probe Response frame:
+	SSID: cudy-tr3000
+	Supported rates: 6.0* 9.0 12.0* 18.0 24.0* 36.0 48.0 54.0 
+	DS Parameter set: channel 36
+	Vendor specific: OUI 00:0c:43, data: 00 00 00 00
+	Vendor specific: OUI 02:54:52, data: 6d 31 3b 66 72 65 73 68 3b 74 72 33 30 30 30
+BSS @MAC2@(on phy0.1-ap0)
+	last seen: 1234.567s [boottime]
+	TSF: 98765432 usec (0d, 00:01:38)
+	freq: 5180.0
+	beacon interval: 100 TUs
+	capability: ESS Privacy SpectrumMgmt (0x0111)
+	signal: -61.00 dBm
+	last seen: 120 ms ago
+	SSID: Example Home
+	Supported rates: 6.0* 9.0 12.0* 18.0 24.0* 36.0 48.0 54.0 
+	DS Parameter set: channel 36
+	RSN:	 * Version: 1
+		 * Group cipher: CCMP
+		 * Pairwise ciphers: CCMP
+		 * Authentication suites: PSK
+		 * Capabilities: 16-PTKSA-RC 1-GTKSA-RC (0x000c)
+	Vendor specific: OUI 00:0c:43, data: 00 00 00 00
+BSS @MAC3@(on phy0.1-ap0)
+	last seen: 1234.567s [boottime]
+	TSF: 98765432 usec (0d, 00:01:38)
+	freq: 5745.0
+	beacon interval: 100 TUs
+	capability: ESS Privacy SpectrumMgmt (0x0111)
+	signal: -77.00 dBm
+	last seen: 120 ms ago
+	SSID: 
+	Supported rates: 6.0* 9.0 12.0* 18.0 24.0* 36.0 48.0 54.0 
+	DS Parameter set: channel 149
+	RSN:	 * Version: 1
+		 * Group cipher: CCMP
+		 * Pairwise ciphers: CCMP
+		 * Authentication suites: PSK
+		 * Capabilities: 16-PTKSA-RC 1-GTKSA-RC (0x000c)

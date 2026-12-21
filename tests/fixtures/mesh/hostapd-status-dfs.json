@@ -1,0 +1,39 @@
+{
+	"driver": "nl80211",
+	"status": "DFS",
+	"bssid": "@MAC1@",
+	"ssid": "cudy-tr3600",
+	"freq": 5500,
+	"channel": 100,
+	"op_class": 129,
+	"beacon_interval": 100,
+	"bss_color": 12,
+	"he_bss_color": 12,
+	"bss_color_partial": false,
+	"bss_colors_in_use": [],
+	"he_spr_sr_control": 0,
+	"he_spr_non_srg_obss_pd_max_offset": 0,
+	"he_spr_srg_obss_pd_min_offset": 0,
+	"he_spr_srg_obss_pd_max_offset": 0,
+	"he_spr_srg_bss_colors": "0000000000000000",
+	"he_spr_srg_partial_bssid": "0000000000000000",
+	"phy": "phy0",
+	"rrm": {
+		"neighbor_report_tx": 0
+	},
+	"wnm": {
+		"bss_transition_query_rx": 0,
+		"bss_transition_request_tx": 0,
+		"bss_transition_response_rx": 0
+	},
+	"airtime": {
+		"time": 0,
+		"time_busy": 0,
+		"utilization": 0
+	},
+	"dfs": {
+		"cac_seconds": 60,
+		"cac_active": true,
+		"cac_seconds_left": 41
+	}
+}

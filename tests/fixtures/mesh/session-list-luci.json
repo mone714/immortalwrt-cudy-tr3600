@@ -1,0 +1,76 @@
+{
+	"ubus_rpc_session": "00000000000000000000000000000000",
+	"timeout": 0,
+	"expires": 0,
+	"acls": {
+		"access-group": {
+			"unauthenticated": [
+				"read"
+			]
+		},
+		"ubus": {
+			"session": [
+				"access",
+				"login"
+			]
+		}
+	},
+	"data": {}
+}
+{
+	"ubus_rpc_session": "0123456789abcdef0123456789abcdef",
+	"timeout": 300,
+	"expires": 211,
+	"acls": {
+		"access-group": {
+			"luci-base": [
+				"read",
+				"write"
+			],
+			"unauthenticated": [
+				"read"
+			]
+		},
+		"ubus": {
+			"session": [
+				"access",
+				"login"
+			],
+			"uci": [
+				"*"
+			]
+		}
+	},
+	"data": {
+		"username": "root"
+	}
+}
+{
+	"ubus_rpc_session": "fedcba9876543210fedcba9876543210",
+	"timeout": 3600,
+	"expires": 3542,
+	"acls": {
+		"access-group": {
+			"luci-base": [
+				"read",
+				"write"
+			],
+			"unauthenticated": [
+				"read"
+			]
+		},
+		"ubus": {
+			"session": [
+				"access",
+				"login"
+			],
+			"uci": [
+				"*"
+			]
+		}
+	},
+	"data": {
+		"token": "00112233445566778899aabbccddeeff",
+		"username": "root"
+	}
+}

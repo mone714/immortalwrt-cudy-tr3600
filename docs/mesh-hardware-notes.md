@@ -1,0 +1,193 @@
+# Mesh 可行性记录（源码研究版）
+
+两台路由器当时没有连接，本文**没有任何真机结果**，全部来自固件实际使用的源码：ImmortalWrt r44452-78eb1c4aeb2、内核 6.18.67、hostapd 2026.12.03、mt76 2026.12.09、netifd 2026.12.12、ustp 2026.10.28、iw 6.17、dropbear 2026.95、rpcd 2026.10.28。
+
+标记：**[源码]** 源码可以证明；**[很可能]** 源码支持，但取决于运行时行为；**[需真机]** 源码不能证明。文件名后的数字是行号，路径相对各自的源码包。
+
+## 计划里不成立的假设
+
+| # | 计划的假设 | 实际情况 | 改成 | 任务 |
+| --- | --- | --- | --- | --- |
+| 1 | `iw dev X scan` 会打印厂商标记 | 镜像里是精简版 `iw`，从不打印，加 `-u` 也不行 | 用 ucode 的 `nl80211` 模块写一个小扫描程序；或改装 `iw-full` 并用 `scan -u` | 3、5、6 |
+| 2 | 给无线回程口设路径成本 1000（ustp 方法、`bridge link` 或 hotplug） | ustpd 没有这个接口，也不看内核里的成本；它按网口速率自己算：1G 为 20000，无线为 2000000 | 不设，删掉 `MESH_WIRELESS_COST`、hotplug 脚本和 `test_backhaul_port_costs_more` | 5 |
+| 3 | WPS 成功后回程自动连上 | 客户端只发出 ubus 事件 `wps_credentials`，不写 UCI，也不连接 | 先监听事件再启动 WPS，收到后自己写 `mesh_bh_sta` | 5 |
+| 4 | 回程两端只要 `multi_ap 1` | AP 端没有 `wds 1` 就不建 4 地址接口；客户端没有 `wds 1` 时，进桥失败后不再重试 | `mesh_bh` 设 `wds 1` + `multi_ap 1`；`mesh_bh_sta` 拿到凭据后也设这两项 | 5、6 |
+| 5 | 会话的 `values.token` | `session list` 里是 `data.token`（`session get` 才是 `values`），而且输出是多个 JSON 对象，不是数组 | `ubus call session list \| jsonfilter -a -e '@[*].data.token'` | 4 |
+| 6 | 160 MHz 必含 DFS | 本固件的 wireless-regdb 补丁去掉了 CN、US 的 DFS；DE 等国家仍有 | 没有 `Radar detection` 的信道一律当可用；CN、US 下 Task 8 不会触发 | 8 |
+| 7 | CAC 期间可直接 `switch_chan` 到 36 | 雷达后重启的 AP 还没发信标，内核返回 `ENOTCONN` | 带上 `"force":true`，失败时 hostapd 会在新信道重启 | 8 |
+| 8 | 两台都开 `background_radar` 就有零等待 DFS | MT7981（TR3000）驱动固定返回不支持；MT7990（TR3600）看 EEPROM，5G 为 3 收或 3 发时不支持 | 可以照设，不支持会被忽略；TR3000 当主路由时必走降级流程 | 5、6、8 |
+| 9 | 子路由的 5G AP 只在 CAC 期间晚起 | 回程客户端没连上时，同射频的 AP 全部停止，WPS 期间也一样 | 配对时不能指望子路由的 5G 还在广播；断回程时只剩 2.4G 和有线 | 5、10 |
+| 10 | `dbclient -y` 总能连上 | `-y` 只接受没见过的主机；同一 IP 换了主机密钥会直接退出，恢复出厂的子路由正是这样 | 配对前从 `known_hosts` 删掉该 IP 的行 | 6 |
+| 11 | 删除 `vendor_elements` 用空值即可 | ubus 方法传空串时只改内存，不更新信标 | 随后调用 `update_beacon` | 4、6 |
+| 12 | 停用的服务名 `AdGuardHome` | 软件源的脚本叫 `adguardhome`；LuCI 社区版 Tailscale 另有 `tailscale-settings` | 用小写名并加上后者 | 5 |
+| 13 | 夹具里可放示例 MAC | `scripts/audit_source.py` 拒绝除全零外的任何 MAC | 夹具用 `@MAC1@` 占位，测试时替换；测试代码也要在运行时拼 MAC | 3 起 |
+
+另外：ustp 已是镜像默认包并常驻，撤销组网时**不要**停用它；usteer 的源码包不在离线缓存里，它的行为未核对。
+
+## 1. 厂商标记
+
+- **[源码]** UCI 是每个 `wifi-iface` 的 `vendor_elements`，十六进制原样写进 hostapd 配置，同时用于信标和探测响应（`ap.uc:188-197`，`ap_drv_ops.c:222`）。脚本不检查格式，写错会让该射频起不来。
+- **[源码]** 不必重载 Wi‑Fi（`src/ap/ubus.c:1585-1640`）：
+
+  ```sh
+  ubus call hostapd.<接口> set_vendor_elements '{"vendor_elements":"dd120254526d313b66726573683b747233303030"}'
+  # 清除
+  ubus call hostapd.<接口> set_vendor_elements '{"vendor_elements":""}'
+  ubus call hostapd.<接口> update_beacon
+  ```
+
+  它替换该 BSS 的整段内容，hostapd 重载后丢失，所以由 `daemon` 定期补设。建议 Task 4 用这个办法：不动 `/etc/config/wireless`，也不断开用户。
+- **[源码]** `iw scan.c:2397`：没有 `IW_FULL` 时 `print_vendor` 直接返回。`iw-full` 需要 `iw dev <接口> scan -u`（`-u` 紧跟 `scan`），格式为：
+
+  ```
+  	Vendor specific: OUI 02:54:52, data: 6d 31 3b 66 …
+  ```
+
+  `iw` 与 `iw-full` 装的是同一个文件，换用时必须取消 `iw`。
+- **推荐**：镜像已有 `nl80211.so`。照 `/usr/share/ucode/iwinfo.uc` 的 `scan()`：发 `NL80211_CMD_TRIGGER_SCAN`（`scan_flags` 带 AP 位 `1<<2`），等 `NEW_SCAN_RESULTS`，再读 `NL80211_CMD_GET_SCAN`；结果里 `information_elements` 是 `{type,data}` 数组。直接输出接口总表的 `<bssid>\t<signal>\t<payload>`。
+- **[很可能]** 在 AP 接口上扫描可行：基座的 mac80211 对 AP 不做限制。例外：自己正用需要雷达检测的信道，且法规不允许离开（非 ETSI）时返回 `EBUSY`；正在扫描时也不能开始 CAC。
+
+接口名：TR3600 是一个 phy、多个 radio，接口形如 `phy0.0-ap0`、`phy0.1-ap0`；TR3000 是 `phy0-ap0`、`phy1-ap0`。一律从 `ubus call network.wireless status` 读取。
+
+## 2. WPS Multi‑AP
+
+**[源码]** `wpad-openssl` 编入了 WPS。镜像里没有 `wpa_cli` 和 `hostapd_cli`，都走 ubus。
+
+| 段 | 选项 |
+| --- | --- |
+| `mesh_bh` | `mode ap`、`network lan`、`encryption psk2`、`key`、`hidden 1`、`multi_ap 1`、`wds 1` |
+| `mesh_pair` | `mode ap`、`network lan`、`encryption psk2`、`key`、`multi_ap 2`、`wps_pushbutton 1`、`multi_ap_backhaul_ssid`、`multi_ap_backhaul_key`（8–63 位，或 64 位十六进制） |
+| `mesh_bh_sta`，取得凭据前 | `mode sta`、`network lan`、`multi_ap 1`、`encryption wps`，不写 `ssid`、`key`、`wds` |
+| `mesh_bh_sta`，取得凭据后 | `mode sta`、`network lan`、`multi_ap 1`、`wds 1`、`encryption psk2`、`ssid`、`key` |
+
+```sh
+# 主路由
+ubus call hostapd.<mesh_pair 接口> wps_start
+ubus call hostapd.<mesh_pair 接口> wps_status     # pbc_status、last_wps_result
+# 子路由：监听必须先于 wps_start
+ubus -S -t 130 listen wps_credentials
+ubus call wpa_supplicant.<客户端接口> wps_start '{"multi_ap":true}'
+```
+
+- **[源码]** 事件内容 `{"wps_credentials":{"encryption":"psk2","ssid":"…","key":"…","ifname":"…"}}`。固件自带的处理程序只有 `/etc/rc.wps/50-wps_sta`，由实体按键触发，可参考。`wps_start` 在客户端总是返回 0，不能用来判断成功。窗口 120 秒。
+- **[源码]** AP 端：`ap_sta_uses_wds`（`sta_info.c:1778`）同时要求 `multi_ap` 和 `wds_sta`，后者只由 `wds 1` 产生（`ap.uc:162-165`）。4 地址接口叫 `<接口>.staN`，由 netifd 加入网桥。
+- **[源码]** 客户端：只有 `multi_ap` 时接口起初是 3 地址，内核拒绝它进桥；netifd 只在 100 ms 后重试一次（`bridge.c:1315`、`2307`），而 4 地址要关联后才打开。加 `wds 1` 则接口一开始就是 4 地址（`supplicant.uc:360-370`）。**[需真机]** 实际进桥。
+- **[源码]** `scan_ssid=1` 总是写入，可以加入隐藏的 `mesh_bh`。`mesh_bh` 会拒绝不带 Multi‑AP 标记的普通客户端（`ieee802_11.c` `check_multi_ap`）。
+- **[源码]** PBC 重叠只看正处于按键状态的 BSS。`wps_independent` 默认开，所以只在 `mesh_pair` 调 `wps_start` 就不会与同射频的其他 BSS 冲突。附近另一台路由器同时按了 WPS 会失败，提示重试即可。
+- **[需真机]** 添加 `mesh_pair` 时同射频其他 BSS 是否断开。
+
+## 3. 空密码 SSH
+
+**[源码]** 可行。服务端补丁 `600-allow-blank-root-password.patch` 让空密码的 root 通过 `none` 认证，前提是 dropbear 未关闭 `PasswordAuth` 与 `RootPasswordAuth`（默认都开）。客户端先试 `none`，不需要终端，也不会询问。
+
+```sh
+export HOME=/etc/tr3600-mesh
+sed -i "/^<IP，点要转义> /d" "$HOME/.ssh/known_hosts"
+dbclient -y -o BatchMode=yes -i "$HOME/id_ed25519" root@<IP> '<命令>'
+```
+
+`$HOME` 目录必须先存在；`.ssh/known_hosts` 会自动创建。下发 root 密码后空密码登录即失效，之后只靠 `/etc/dropbear/authorized_keys`，所以密钥要在同一次 `apply` 里写好。
+
+## 4. LuCI 登录会话
+
+**[源码]** `rpcd session.c` `rpc_handle_list`：不带参数时逐个输出所有会话，每个是独立对象，字段 `ubus_rpc_session`、`timeout`、`expires`、`acls`、`data`。总有一个全零 ID 的默认会话。`token` 只由 LuCI 登录写入（`dispatcher.uc:498-510`）；直接调用 `session login` 只有 `username`；SSH 登录不产生会话。
+
+```sh
+[ -n "$(ubus call session list | jsonfilter -a -e '@[*].data.token')" ]   # 有人登录过网页
+```
+
+会话会过期且只在内存里，所以要在 `fresh` 期间持续检查。
+
+## 5. RSTP（ustp）
+
+```sh
+uci set network.<br-lan 的 device 段>.stp=1
+uci set network.<br-lan 的 device 段>.priority=4096   # 仅主路由；默认 28672
+```
+
+- **[源码]** netifd 建桥前发出 `stp_init`，内核再调用 `/sbin/bridge-stp`。ustpd 在运行就由它处理，默认 RSTP；调用失败则退回内核 STP（`br_stp_if.c:148-175`），那时普通终端要等 forward_delay（默认 8 秒）的两倍。
+- **[源码]** 成本 `20000000 / 速率`（`mstp.c:98`）：2.5G 为 8000，1G 为 20000，100M 为 200000。无线口读不到速率，按 10M 计为 2000000。有线自然优先。
+- **[源码]** 读端口状态：`cat /sys/class/net/<接口>/brport/state`，3 转发、4 阻塞、2 学习、1 监听、0 停用。镜像里没有 `bridge` 命令。
+- **[源码]** 普通终端插线后约 3 秒被认作边缘口并放行（`Migrate_Time` 3 秒，`mstp.c:3083`）。
+- **[源码]** 普通 AP 接口自动过滤 BPDU；回程的 `.staN` 和客户端接口不过滤（`wireless-device.uc:122-150`、`handle_wds_sta_links`），所以环路能被发现。
+- **[源码]** 改 `stp` 或 `priority` 会重建 br‑lan，LAN 短暂中断。
+- **[源码]** 两个机型的 LAN、WAN 是独立网口 `eth1`、`eth0`，不经过 DSA 交换。bridger 只加速处于转发状态的端口（`flow.c:182`）；流表补丁 708 在终端换端口时拆除旧流。**[需真机]** 硬件分载下的切换。
+- **[很可能]** 拔线立即切换；链路没断但不通时约 3 秒。**[需真机]** 实际耗时与有无广播风暴。
+
+## 6. DFS
+
+**法规 [源码]**（`600-custom-change-txpower-and-dfs.patch` 后的 `db.txt`）：
+
+| 国家 | 160 MHz |
+| --- | --- |
+| CN | 36–64，无 DFS；100–144 禁用 |
+| US | 36–64 与 100 起，均无 DFS |
+| DE 等 ETSI | 36–64（52–64 需 DFS）、100–128（需 DFS） |
+| 未设置（00） | 没有可用的；AP 只能用 36–48，最宽 80 MHz |
+
+固件默认不设国家，5G 默认最宽 80 MHz。降级目标 149 只在允许它的国家可用（00 不行）。
+
+**状态 [源码]**：`ubus call hostapd.<接口> get_status` 的 `status` 为 `UNINITIALIZED`、`DISABLED`、`COUNTRY_UPDATE`、`ACS`、`HT_SCAN`、`DFS`、`NO_IR`、`ENABLED`；CAC 中是 `DFS`，并有 `dfs.cac_active`、`dfs.cac_seconds`、`dfs.cac_seconds_left`。
+
+**雷达事件 [源码]**：订阅 `hostapd.<接口>`，同射频每个 BSS 都会发（`ubus.c:4236-4254`）：
+
+```
+{ "radar-detected": {"frequency":5500,"width":5,"center1":5570,"center2":0} }
+```
+
+`width` 是枚举：3 为 80 MHz，5 为 160 MHz。后台链路发现的雷达也发同一事件。
+
+**hostapd 自己的处理 [源码]**（`dfs.c`）：先找同宽度、不需 CAC 的信道并直接切换；没有就选要 CAC 的信道并重启，5G 停约 60 秒；都不行才缩窄。有后台雷达且备用信道已检测好时立即切过去。UCI 不变。
+
+**切换**（对射频上所有 BSS 生效；`sec_channel_offset` 要写明，36、44、52、100、149 为 1，40、48 为 -1）：
+
+```sh
+# 36 信道 80 MHz
+ubus call hostapd.<接口> switch_chan '{"freq":5180,"bcn_count":10,"center_freq1":5210,"bandwidth":80,"sec_channel_offset":1,"force":true}'
+```
+
+| 目标 | `freq` | `center_freq1` | `bandwidth` |
+| --- | --- | --- | --- |
+| 36 / 80 | 5180 | 5210 | 80 |
+| 149 / 80 | 5745 | 5775 | 80 |
+| 36 / 160 | 5180 | 5250 | 160 |
+| 100 / 160 | 5500 | 5570 | 160 |
+
+HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核拒绝切换（`nl80211.c:12794`），`force` 让 hostapd 改为在新信道重启（`ubus.c:1572-1577`）。
+
+**后台雷达 [源码]**：`mt7915/eeprom.c:369` 对 0x7981 返回 false；`mt7996/eeprom.c:427` 对 MT7990 看 EEPROM。不支持时 hostapd 脚本忽略 `background_radar`。检查：`iw phy | grep RADAR_BACKGROUND`。
+
+**`iw phy <phy> channels` [源码]**（精简版也打印；格式见夹具）：TR3600 一次列出两个频段。不需 DFS 的信道没有 `DFS state` 行；`[52] ` 后有一个空格；状态为 `usable`、`available`、`unavailable`，后跟 `(for N sec)`。
+
+**模拟雷达 [源码]**：`echo 1 > /sys/kernel/debug/ieee80211/<phy>/mt76/radar_trigger`，2 为后台链路。TR3600 当前信道不需 DFS 时写入没有效果，扫描时返回 `EBUSY`。
+
+**回程客户端与 AP 同射频 [源码]**：客户端未连接时 AP 停止；连上后 AP 在同一信道启动，宽度取两者较小值；主路由切信道时一起跟随（`hostapd.uc` `apsta_state`）。DFS 信道上子路由 AP 仍要自己做 CAC。**[需真机]** 客户端在线时 CAC 能否完成。
+
+## 7. netifd、procd 与首次启动
+
+- **[源码]** 有 `setsid`、`flock`、`md5sum`、`sha256sum`、`awk`、`timeout`、`nc`、`brctl`、`jsonfilter`、`ucode`、`dropbearkey`、`ip`（完整版）；没有 `bridge`、`ethtool`、`wpa_cli`。
+- **[源码]** `uci commit` 只写文件。`reload_config` 用 md5 比较每个配置，对变化的发 `config.change`，触发 `procd_add_reload_trigger` 登记过的服务；异步，返回时尚未生效。
+- **[源码]** 本仓库有 `98-tr3600-feeds` 和 `99-tr3600`，后者写入 `system.@imm_init[0].tr3600_doh=1`。`95-tr3600-mesh` 排在它们之前，判断成立。不能用“没有 `imm_init` 节”判断，因为 11、30、90 号脚本可能已经创建它。
+- **补充条件**：从官方 ImmortalWrt 保留配置刷来、又没设密码时，也没有 `tr3600_doh`，会误判为全新。再要求 `system.@imm_init[0].lang` 不存在（它由 `99-default-settings` 写入）。
+- **[源码]** 子路由应停用（存在才处理）：`openclash`、`tr3600-failover`、`quickstart`、`startdhns`、`ddns`、`adguardhome`、`https-dns-proxy`、`tailscale`、`tailscale-settings`、`zerotier`、`odhcpd`。`startdhns` 会随网络变化再次启动 `quickstart`，必须一起停；接口 hotplug `21-startdhns` 只对 `wan` 和 `planb` 动作。
+
+## 8. 升级与恢复出厂
+
+- **[源码]** `firstboot -y` 即 `factoryreset -y`：overlay 已挂载时删除其中全部文件并标记，不会询问。它不重启，要接 `reboot`；或用 `firstboot -y -r`。两机型都有 `rootfs_data`，与复位键走同一程序。**[需真机]** 实际执行一次。
+- **[源码]** `/lib/upgrade/keep.d/*` 里的路径在保留配置升级时保留，目录会递归；conffiles 只保留改过的。所以 `/etc/tr3600-mesh/` 要列入 keep.d，`/etc/config/tr3600_mesh` 列为 conffile。
+- **[源码]** 不保留配置刷入等同全新首次启动。
+
+## 接上真机后要确认
+
+先征得用户同意，两台各执行 `sysupgrade -b /tmp/backup.tar.gz` 并拷回电脑。两台默认地址都是 192.168.10.1，要先改掉一台。
+
+1. **标记**：在一台的 5G 接口执行第 1 节的 `set_vendor_elements`；另一台用 ucode 扫描程序查看，应得到原载荷。执行清除命令后再扫，标记应消失。两个方向各一次，期间已连接的设备不应断开。
+2. **配对**：按第 2 节建三个段并运行命令。确认收到 `wps_credentials`；写入凭据后 `iw dev` 显示客户端 `4addr: on`；主路由出现 `.staN`；`brctl show` 两端都在 br‑lan；子路由下的终端能上网。记录添加 `mesh_pair` 时其他设备断开几秒。两个方向各一次。
+3. **SSH**：空密码时运行第 3 节命令并接 `</dev/null`，应直接返回。子路由恢复出厂后不清 `known_hosts` 再试，应失败；清掉后应成功。
+4. **会话**：登录网页前后各运行一次第 4 节命令，结果应由空变为有值。
+5. **RSTP**：两台开 `stp`，`logread | grep -i stp` 确认 ustpd 接管。连上网线：子路由无线回程口的 `brport/state` 应为 4。拔线，用连续 ping 记录中断时间。再测普通终端插线多久可用，并在硬件分载开启时重复。
+6. **后台雷达**：两台运行 `iw phy | grep RADAR_BACKGROUND`。预期 TR3000 没有；TR3600 待定。
+7. **DFS**：国家设为当地允许且需要 DFS 的，信道 100、160 MHz。记录主路由 CAC 时长、子路由 5G AP 何时出现。再写 `radar_trigger`，用 `ubus subscribe hostapd.<接口>` 记录事件、新信道和中断时间；在 `status` 为 `DFS` 时运行带 `force` 的 `switch_chan`，确认几秒内在 36 恢复。
+8. **恢复出厂**：在子路由执行 `firstboot -y; reboot`，确认回到初始化状态。
+9. **替换夹具**：用真实输出替换 `tests/fixtures/mesh/` 的合成文件，MAC 换成占位符，SSID 和会话 ID 换成虚构值。
+10. 用备份 `sysupgrade -r` 还原两台，确认网络恢复。
