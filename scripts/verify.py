@@ -13,7 +13,7 @@ import tarfile
 from pathlib import Path
 
 from audit_source import SECRETS, find
-from prepare import PAGE_VERSION, ROOT, SRC, WED_PATCHES, needs_wed_patches, page_version
+from prepare import LOCK, OPENCLASH_UI, PAGE_VERSION, ROOT, SRC, WED_PATCHES, needs_wed_patches, page_version
 from select_features import BOARDS, FEATURES, selected, selected_board
 
 TARGET = SRC / 'bin/targets/mediatek/filogic'
@@ -82,6 +82,10 @@ def check_files(rootfs, seed, chosen, board):
     if 'openclash' in chosen:
         page = 'usr/lib/lua/luci/view/openclash/config_merge_editor.htm'
         require('myEditor_def.value = OC_EDITOR_STREAM_MARKER' in (rootfs / page).read_text(encoding='utf-8'), 'OpenClash could not save its config page')
+        for name, spec in LOCK['dashboards'].items():
+            shipped = rootfs / 'usr/share/openclash/ui' / name / 'index.html'
+            require(shipped.is_file() and shipped.read_bytes() == (SRC / OPENCLASH_UI / name / 'index.html').read_bytes(),
+                    f'the {name} panel is not release {spec["version"]}')
     if 'luci-app-tr3600-fan' in board['packages']:
         require((rootfs / 'etc/rc.d/S13tr3600-fan').is_symlink(), 'the fan would wait for other services')
     require("country && band_name != '2g'" not in (rootfs / 'lib/wifi/mac80211.uc').read_text(encoding='utf-8'), '5 GHz would not get the default Wi-Fi name')

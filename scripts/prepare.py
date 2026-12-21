@@ -4,9 +4,15 @@
 Only prepares sources and .config under immortalwrt/; it compiles no firmware.
 """
 import hashlib
+import io
 import json
+import re
 import shutil
 import subprocess
+import tarfile
+import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from audit_source import audit
@@ -22,6 +28,11 @@ WED_PATCHES = {
     'kernel.patch': 'target/linux/mediatek/patches-6.18/999-tr3600-wed.patch',
     'mt76.patch': 'package/kernel/mt76/patches/999-tr3600-wed.patch',
 }
+
+
+# OpenClash ships panels a year older than their projects' releases. Its own update
+# button replaces the whole folder with a release; so does this, at a pinned version.
+OPENCLASH_UI = 'feeds/luci/applications/luci-app-openclash/root/usr/share/openclash/ui'
 
 
 def needs_wed_patches(board, chosen):
@@ -86,6 +97,62 @@ def install_feeds():
     run('./scripts/feeds', 'install', '-a', '-p', 'tr3600')
 
 
+def unpack_dashboard(archive, target):
+    """Replace target with the release in archive, a zip or tar.gz holding index.html at its top or in one folder."""
+    work = target.parent / f'.{target.name}.new'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    try:
+        if archive[:2] == b'PK':
+            with zipfile.ZipFile(io.BytesIO(archive)) as packed:
+                packed.extractall(work)
+        else:
+            with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as packed:
+                packed.extractall(work, filter='data')
+        top = work
+        while not (top / 'index.html').is_file():
+            inner = [path for path in top.iterdir() if path.name != '.DS_Store']
+            if len(inner) != 1 or not inner[0].is_dir():
+                raise SystemExit(f'{target.name}: no index.html in the release')
+            top = inner[0]
+        index = (top / 'index.html').read_text(encoding='utf-8')
+        # The same check as OpenClash's own update: every local script and style is there.
+        scripts = 0
+        for ref in re.findall(r'(?:src|href)\s*=\s*[\'"]([^\'"]+)[\'"]', index):
+            ref = ref.split('#')[0].split('?')[0].removeprefix('./')
+            if not ref or re.match(r'(?i)(https?:|//|/|data:|mailto:)', ref) or not ref.endswith(('.js', '.css')):
+                continue
+            if not (top / ref).is_file() or not (top / ref).stat().st_size:
+                raise SystemExit(f'{target.name}: index.html needs the missing {ref}')
+            scripts += ref.endswith('.js')
+        if not scripts:
+            raise SystemExit(f'{target.name}: index.html loads no script')
+        shutil.rmtree(target, ignore_errors=True)
+        top.rename(target)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def fetch(url, digest):
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                data = response.read()
+            break
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(3)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SystemExit(f'{url} does not match its pinned checksum')
+    return data
+
+
+def install_dashboards():
+    for name, spec in LOCK['dashboards'].items():
+        unpack_dashboard(fetch(spec['url'], spec['sha256']), SRC / OPENCLASH_UI / name)
+
+
 def configure(seed, chosen):
     (SRC / '.config').write_text(seed)
     run('make', 'defconfig')
@@ -113,6 +180,8 @@ if __name__ == '__main__':
         for name, target in WED_PATCHES.items():
             shutil.copyfile(ROOT / 'patches/wed' / name, SRC / target)
     install_feeds()
+    if 'openclash' in chosen:
+        install_dashboards()
     copy_files()
     configure(seed, chosen)
     print('Sources and configuration are ready in', SRC.name)

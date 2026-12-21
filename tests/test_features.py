@@ -1,18 +1,23 @@
 """The feature list, config.seed, workflow form and package sources must agree."""
+import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from audit_source import PERSONAL, SECRETS, find
+from prepare import fetch, unpack_dashboard
 from select_features import (BOARDS, FEATURES, board_options, complete, defaults, from_inputs, leaked,
                              render, render_board, selected, selected_board)
 
@@ -161,10 +166,79 @@ class Sources(unittest.TestCase):
             self.assertRegex(spec['commit'], r'^[0-9a-f]{40}$')
         self.assertTrue(lock['immortalwrt']['commit'].startswith(lock['immortalwrt']['revision'].split('-')[1]))
 
+    def test_dashboards_are_pinned_releases(self):
+        lock = json.loads((ROOT / 'sources.json').read_text())
+        self.assertEqual(set(lock['dashboards']), {'zashboard', 'metacubexd'})
+        for name, spec in lock['dashboards'].items():
+            self.assertRegex(spec['sha256'], r'^[0-9a-f]{64}$')
+            self.assertTrue(spec['url'].startswith('https://github.com/'), name)
+            self.assertIn(f"/releases/download/{spec['version']}/", spec['url'])
+
     def test_default_address_is_documented(self):
         self.assertIn('CONFIG_TARGET_PREINIT_IP="192.168.10.1"', SEED)
         self.assertIn('CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT=y', SEED)
         self.assertIn('`192.168.10.1`', (ROOT / 'README.md').read_text(encoding='utf-8'))
+
+
+class Dashboards(unittest.TestCase):
+    """OpenClash's panels are replaced by whole releases, as its own update button does."""
+    INDEX = '<script type="module" src="./assets/app.js"></script><link href="./assets/app.css"><link href="https://cdn.example/x.css">'
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.target = self.root / 'ui/zashboard'
+        (self.target / 'assets').mkdir(parents=True)
+        (self.target / 'assets/old.js').write_text('old')
+        (self.target / 'index.html').write_text('old')
+
+    @staticmethod
+    def zipped(files):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as packed:
+            for name, text in files.items():
+                packed.writestr(name, text)
+        return data.getvalue()
+
+    @staticmethod
+    def tarred(files):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as packed:
+            for name, text in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(text.encode())
+                packed.addfile(info, io.BytesIO(text.encode()))
+        return data.getvalue()
+
+    def release(self, prefix=''):
+        return {prefix + 'index.html': self.INDEX, prefix + 'assets/app.js': 'js', prefix + 'assets/app.css': 'css'}
+
+    def test_release_in_a_folder_replaces_the_old_panel(self):
+        unpack_dashboard(self.zipped(self.release('dist/')), self.target)
+        self.assertEqual(sorted(p.relative_to(self.target).as_posix() for p in self.target.rglob('*') if p.is_file()),
+                         ['assets/app.css', 'assets/app.js', 'index.html'])
+        self.assertEqual([p.name for p in self.target.parent.iterdir()], ['zashboard'])
+
+    def test_release_at_the_top_of_a_tarball(self):
+        unpack_dashboard(self.tarred(self.release('./')), self.target)
+        self.assertEqual((self.target / 'index.html').read_text(), self.INDEX)
+
+    def test_incomplete_release_keeps_the_old_panel(self):
+        broken = self.release()
+        del broken['assets/app.js']
+        for archive in (self.zipped(broken), self.zipped({'readme.txt': 'x'})):
+            with self.assertRaises(SystemExit):
+                unpack_dashboard(archive, self.target)
+            self.assertEqual((self.target / 'index.html').read_text(), 'old')
+            self.assertEqual([p.name for p in self.target.parent.iterdir()], ['zashboard'])
+
+    def test_download_must_match_its_checksum(self):
+        path = self.root / 'release.zip'
+        path.write_bytes(b'release')
+        self.assertEqual(fetch(path.as_uri(), hashlib.sha256(b'release').hexdigest()), b'release')
+        with self.assertRaises(SystemExit):
+            fetch(path.as_uri(), '0' * 64)
 
 
 class Audit(unittest.TestCase):
