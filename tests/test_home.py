@@ -803,6 +803,27 @@ class Chart(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which('node'), 'node not found')
+class Ipv6(unittest.TestCase):
+    """The IPv6 row shows the addresses themselves."""
+
+    def lines(self, exit):
+        page = (FILES / 'www/luci-static/resources/view/tr3600-home.js').read_text(encoding='utf-8')
+        source = page[page.index('function ipv6Lines'):page.index('function updateCards')]
+        code = f'{source}; console.log(JSON.stringify(ipv6Lines({json.dumps(exit)})))'
+        return json.loads(subprocess.run(['node', '-e', code], capture_output=True, text=True, check=True).stdout)
+
+    def test_addresses_are_shown_global_first_and_once(self):
+        exit = {'ipv6': ['fd00::5', '2001:db8::5', '2001:db8::5'], 'ipv6_prefix': ['2001:db8:1::/60']}
+        self.assertEqual(self.lines(exit), {'lines': ['2001:db8::5', 'fd00::5'], 'prefix': False})
+
+    def test_prefix_when_the_line_has_no_address(self):
+        self.assertEqual(self.lines({'ipv6': [], 'ipv6_prefix': ['2001:db8:1::/60']}), {'lines': ['2001:db8:1::/60'], 'prefix': True})
+
+    def test_nothing_without_a_line(self):
+        self.assertEqual(self.lines(None), {'lines': [], 'prefix': True})
+
+
+@unittest.skipUnless(shutil.which('node'), 'node not found')
 class Page(unittest.TestCase):
     """Speeds and the watch over the connection, taken out of the page."""
 
