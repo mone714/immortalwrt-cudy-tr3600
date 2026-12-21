@@ -23,7 +23,7 @@ SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 # The places the scripts use on a router. Longer names that start with one of them count too.
 PLACES = re.compile(r'(?<![\w.])/(?:usr/lib(?:exec)?/tr3600-mesh|etc/(?:tr3600-mesh|shadow|dropbear|init\.d)|var/run/tr3600-mesh'
-                    r'|sys/class/net|tmp/(?:sysinfo|dhcp\.leases))')
+                    r'|sys/class/net|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
 
 # Every fake first adds its name and arguments to the calls. One write per call keeps them apart.
 FAKE_SHELL = '''#!/bin/sh
@@ -100,8 +100,13 @@ elif command == 'delete':
     for entry in [entry for entry in data if entry == key or entry.startswith(key + '.')]:
         del data[entry]
 elif command == 'commit':
+    if os.path.exists(ROOT + '/commit-fails'):
+        fail('I/O error')
     kept = {entry: old for entry, old in store['saved'].items() if name and not entry.startswith(name + '.')}
     store['saved'] = {**kept, **{entry: new for entry, new in data.items() if not name or entry.startswith(name + '.')}}
+elif command == 'revert':
+    store['now'] = {entry: old for origin, mine in ((data, False), (store['saved'], True))
+                    for entry, old in origin.items() if entry.startswith(name + '.') == mine}
 else:
     sys.exit('the fake uci has no ' + command)
 if command not in ('get', 'show'):
@@ -124,6 +129,12 @@ if key not in answers:
 answer = answers[key]
 if answer is not None:
     print(answer if isinstance(answer, str) else json.dumps(answer))
+'''
+# Only for a host without hexdump. The scripts use one format.
+FAKE_HEXDUMP = FAKE_PYTHON + r'''
+if sys.argv[1:] != ['-v', '-e', '/1 "%02x"']:
+    sys.exit('the fake hexdump does not know these arguments')
+print(sys.stdin.buffer.read().hex(), end='')
 '''
 # The part of jsonfilter the scripts need: names, places, * and comparisons such as [@.section="x"].
 FAKE_JSONFILTER = FAKE_PYTHON + r'''
@@ -229,7 +240,9 @@ class MeshShell(unittest.TestCase):
         self.write('uci.json', '{"saved": {}, "now": {}}')
         for name, program in (('uci', FAKE_UCI), ('ubus', FAKE_UBUS), ('jsonfilter', FAKE_JSONFILTER)):
             self.write(f'bin/{name}', program, 0o755)
-        for name in ('iw', 'dbclient', 'logger', 'wifi', 'reboot', 'firstboot'):
+        if not shutil.which('hexdump'):
+            self.write('bin/hexdump', FAKE_HEXDUMP, 0o755)
+        for name in ('iw', 'dbclient', 'logger', 'wifi', 'reboot', 'firstboot', 'reload_config', 'sync', 'sleep'):
             self.tool(name)
 
     def write(self, path, text, mode=0o644):
@@ -293,6 +306,18 @@ class Package(MeshShell):
             result = self.run_mesh(command)
             self.assertEqual((result.returncode, result.stdout), (2, ''))
             self.assertIn('usage: ', result.stderr)
+
+    def test_daemon_without_its_library_or_a_known_state_fails(self):
+        for state in (None, 'satellite', 'nonsense'):
+            with self.subTest(state=state):
+                self.configure({'tr3600_mesh.node': 'node', **({'tr3600_mesh.node.state': state} if state else {})})
+                result = self.run_mesh('daemon')
+                self.assertEqual((result.returncode, result.stdout), (1, ''))
+                self.assertRegex(result.stderr, f"^tr3600-mesh: .*'{state or ''}'\n$")
+        (self.root / 'usr/lib/tr3600-mesh/common.sh').unlink()
+        result = self.run_mesh('daemon')
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertRegex(result.stderr, r'^tr3600-mesh: .*common\.sh.*\n$')
 
     def test_settings_survive_an_upgrade(self):
         self.assertIn('/etc/config/tr3600_mesh\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
@@ -367,6 +392,200 @@ class Common(MeshShell):
         self.assertNotEqual(self.run_common('mesh_state').returncode, 0)
         self.configure({'tr3600_mesh.node': 'node', 'tr3600_mesh.node.state': 'fresh'})
         self.assertEqual(self.printed('mesh_state'), 'fresh\n')
+
+
+class FreshState(MeshShell):
+    """Whether a router may be found and added. One that somebody uses never may."""
+    SESSIONS = (ROOT / 'tests/fixtures/mesh/session-list-luci.json').read_text(encoding='utf-8')
+    NODE = {'tr3600_mesh.node': 'node', 'tr3600_mesh.main': 'main'}
+    FRESH = {**NODE, 'tr3600_mesh.node.state': 'fresh'}
+    NOTES = {'system.cfg04': 'imm_init', 'system.cfg04.anon_mount': '1'}
+    WIRELESS = {
+        'wireless.radio0': 'wifi-device', 'wireless.radio0.band': '2g', 'wireless.radio0.channel': '1',
+        'wireless.default_radio0': 'wifi-iface', 'wireless.default_radio0.device': 'radio0', 'wireless.default_radio0.mode': 'ap',
+        'wireless.default_radio0.ssid': "It's a \\ 路由=1; x", 'wireless.default_radio0.encryption': 'none',
+        'wireless.radio1': 'wifi-device', 'wireless.radio1.band': '5g', 'wireless.radio1.channel': '36',
+        'wireless.default_radio1': 'wifi-iface', 'wireless.default_radio1.device': 'radio1', 'wireless.default_radio1.mode': 'ap',
+    }
+    MARK = 'dd120254526d313b66726573683b747233303030'
+
+    def setUp(self):
+        super().setUp()
+        self.write('tmp/sysinfo/board_name', 'cudy,tr3000-v1\n')
+        self.configure({**self.FRESH, **self.WIRELESS})
+        self.radios('phy0-ap0', 'phy1-ap0')
+        self.sessions(self.SESSIONS.partition('\n}\n')[0] + '\n}\n')
+
+    def radios(self, *names):
+        """Start the main Wi-Fi of 2.4 and 5 GHz on these interfaces; None is not up yet."""
+        self.answer({'network.wireless status': {f'radio{band}': {'up': bool(name), 'interfaces': [
+            {'section': f'default_radio{band}', **({'ifname': name} if name else {})}]} for band, name in enumerate(names)}})
+        self.answer({f'hostapd.{name} {method}': None for name in names if name for method in ('set_vendor_elements', 'update_beacon')})
+
+    def sessions(self, text):
+        self.answer({'session list': text})
+
+    def fresh(self, code):
+        return self.run_common(f'. "{self.root}/usr/lib/tr3600-mesh/fresh.sh"\n{code}')
+
+    def ends(self):
+        result = self.fresh('fresh_should_end')
+        self.assertEqual((result.stdout, result.stderr), ('', ''))
+        return result.returncode == 0
+
+    def state(self):
+        return self.settings('tr3600_mesh').get('tr3600_mesh.node.state')
+
+    def marks(self):
+        """What hostapd was asked: interface, method and the elements."""
+        return [(call[2].removeprefix('hostapd.'), call[3], json.loads(call[4])['vendor_elements'] if len(call) > 4 else None)
+                for call in self.calls('ubus', 'call') if call[2].startswith('hostapd.')]
+
+    def first_boot(self, settings, shadow='root:::0:99999:7:::\n'):
+        """Run the first start with these settings, and give the state after it."""
+        self.write('uci.json', json.dumps({'saved': settings, 'now': settings}))
+        self.write('etc/shadow', shadow)
+        # Like /etc/init.d/boot does.
+        result = self.execute('-c', f'cd "{self.root}/etc/uci-defaults" && ( . ./95-tr3600-mesh )')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        return self.state()
+
+    def test_config_less_first_boot_is_fresh(self):
+        self.assertEqual(self.first_boot(self.NODE), 'fresh')
+        self.assertEqual(self.first_boot({**self.NODE, **self.NOTES}), 'fresh')
+        self.assertEqual(self.first_boot({}), 'fresh')
+        self.assertLess('95-tr3600-mesh', '98-tr3600-feeds')
+
+    def test_kept_settings_upgrade_is_not_fresh(self):
+        for note in ('tr3600_doh', 'lang'):
+            self.assertEqual(self.first_boot({**self.NODE, **self.NOTES, f'system.cfg04.{note}': '1'}), 'standalone', note)
+        for shadow in ('root:$5$salt$hash:1:0:99999:7:::\n', 'root:!:0:0:99999:7:::\n', 'daemon:*:0:0:99999:7:::\n', ''):
+            self.assertEqual(self.first_boot(self.NODE, shadow), 'standalone', shadow)
+
+    def test_settings_kept_from_any_other_firmware_are_not_fresh(self):
+        for archive in ('sysupgrade.tgz', 'tmp/sysupgrade.tar'):
+            self.write(archive, '')
+            self.assertEqual(self.first_boot(self.NODE), 'standalone', archive)
+            (self.root / archive).unlink()
+
+    def test_a_known_state_stays(self):
+        self.write('sysupgrade.tgz', '')
+        for state in ('fresh', 'standalone', 'joining', 'satellite'):
+            self.assertEqual(self.first_boot({**self.NODE, 'tr3600_mesh.node.state': state}, 'root:x:1:0:99999:7:::\n'), state)
+
+    def test_usteer_runs_only_in_a_mesh(self):
+        self.write('etc/init.d/usteer', FAKE_SHELL, 0o755)
+        satellite = {'tr3600_mesh.020000000001': 'satellite', 'tr3600_mesh.020000000001.name': '客厅'}
+        for state, more, expected in ((None, {}, 1), ('fresh', {}, 1), ('standalone', {}, 1), ('joining', {}, 1),
+                                      ('standalone', satellite, 0), ('satellite', {}, 0)):
+            with self.subTest(state=state, more=more):
+                self.write('calls', '')
+                self.first_boot({**self.NODE, **more, **({'tr3600_mesh.node.state': state} if state else {})})
+                self.assertEqual(self.calls('usteer'), [['usteer', 'disable']] * expected)
+
+    def test_untouched_router_stays_fresh(self):
+        self.assertFalse(self.ends())
+
+    def test_password_ends_fresh(self):
+        self.write('etc/shadow', 'root:$5$salt$hash:1:0:99999:7:::\n')
+        self.assertTrue(self.ends())
+        (self.root / 'etc/shadow').unlink()
+        self.assertTrue(self.ends())
+
+    def test_web_login_ends_fresh(self):
+        self.sessions(self.SESSIONS)
+        self.assertTrue(self.ends())
+
+    def test_ssh_or_rpc_session_without_token_does_not_end_fresh(self):
+        self.sessions('\n}\n'.join(self.SESSIONS.split('\n}\n')[:2]) + '\n}\n')
+        self.assertFalse(self.ends())
+
+    def test_daemon_ends_fresh_as_soon_as_the_router_is_used(self):
+        # Setting a password during the third pause.
+        self.tool('sleep', 'echo >> "$MESH_ROOT/pauses"\n[ "$(wc -l < "$MESH_ROOT/pauses")" -lt 3 ] || echo "root:x:1::::::" > "$MESH_ROOT/etc/shadow"')
+        result = self.run_mesh('daemon')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertEqual(self.state(), 'standalone')
+        on = [(name, 'set_vendor_elements', self.MARK) for name in ('phy0-ap0', 'phy1-ap0')]
+        self.assertEqual(self.marks()[:-4], on * 3)
+
+    def test_daemon_checks_before_it_advertises(self):
+        self.sessions(self.SESSIONS)
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual(self.state(), 'standalone')
+        self.assertNotIn(self.MARK, [mark for _, _, mark in self.marks()])
+
+    def test_ending_that_cannot_be_saved_is_tried_again(self):
+        self.write('etc/shadow', 'root:x:1::::::\n')
+        self.write('commit-fails', '')
+        self.assertNotEqual(self.run_mesh('daemon').returncode, 0)
+        # The mark is gone all the same, and the next run must still see a router that is fresh.
+        self.assertIn(('phy1-ap0', 'set_vendor_elements', ''), self.marks())
+        self.assertEqual(self.run_common('mesh_state').stdout, 'fresh\n')
+        (self.root / 'commit-fails').unlink()
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual(self.state(), 'standalone')
+
+    def test_advertise_sets_and_clears_both_bands(self):
+        for command, expected in (
+                ('on', [(name, 'set_vendor_elements', self.MARK) for name in ('phy0-ap0', 'phy1-ap0')]),
+                ('off', [call for name in ('phy0-ap0', 'phy1-ap0') for call in ((name, 'set_vendor_elements', ''), (name, 'update_beacon', None))])):
+            self.write('calls', '')
+            result = self.run_mesh('advertise', command)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+            self.assertEqual(self.marks(), expected)
+            self.assertEqual(self.calls('wifi') + self.calls('reload_config'), [])
+        self.assertEqual(self.settings('wireless'), self.WIRELESS)
+
+    def test_advertise_skips_a_band_that_is_not_up(self):
+        self.radios(None, 'phy1-ap0')
+        result = self.run_mesh('advertise', 'on')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(self.marks(), [('phy1-ap0', 'set_vendor_elements', self.MARK)])
+        # netifd knows the interface before hostapd answers for it.
+        self.radios('phy7-ap0', 'phy1-ap0')
+        answers = json.loads((self.root / 'ubus.json').read_text())
+        self.write('ubus.json', json.dumps({key: value for key, value in answers.items() if 'phy7' not in key}))
+        for command in ('on', 'off'):
+            result = self.run_mesh('advertise', command)
+            self.assertEqual((result.returncode, result.stderr), (0, ''))
+
+    def test_only_a_fresh_router_advertises(self):
+        for state in ('standalone', 'joining', 'satellite'):
+            self.configure({'tr3600_mesh.node.state': state})
+            self.assertNotEqual(self.run_mesh('advertise', 'on').returncode, 0)
+        self.assertNotEqual(self.run_mesh('advertise', 'maybe').returncode, 0)
+        self.assertEqual(self.marks(), [])
+
+    def test_ending_fresh_leaves_wireless_as_it_was(self):
+        shown = lambda: self.execute('-c', 'uci show wireless').stdout
+        before = shown()
+        self.assertEqual(self.fresh('fresh_end').returncode, 0)
+        self.assertEqual((self.state(), shown(), self.settings('wireless')), ('standalone', before, self.WIRELESS))
+        self.assertEqual(self.calls('wifi'), [])
+        # The init script hears of the new state only from this.
+        self.assertEqual(self.calls('reload_config'), [['reload_config']])
+
+    def test_service_instances(self):
+        init = self.root / 'etc/init.d/tr3600-mesh'
+        script = 'procd_open_instance() { echo "open $*"; }; procd_set_param() { echo "$*"; }; procd_close_instance() { :; }\n' \
+                 'procd_add_reload_trigger() { echo "$*"; }\n' f'. "{init}"\n'
+        satellite = {'tr3600_mesh.020000000001': 'satellite'}
+        for state, more, expected in (('fresh', {}, ['daemon']), ('standalone', {}, []), ('standalone', satellite, ['daemon', 'radar']),
+                                      ('joining', {}, ['daemon']), ('satellite', {}, []), (None, {}, [])):
+            with self.subTest(state=state, more=more):
+                settings = {**self.NODE, **more, **({'tr3600_mesh.node.state': state} if state else {})}
+                self.write('uci.json', json.dumps({'saved': settings, 'now': settings}))
+                result = self.execute('-c', script + 'start_service')
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                lines = result.stdout.splitlines()
+                self.assertEqual([line for line in lines if line.startswith('open')], [f'open {name}' for name in expected])
+                self.assertEqual([line for line in lines if line.startswith('command')],
+                                 [f'command {self.root}/usr/libexec/tr3600-mesh {name}' for name in expected])
+                # A daemon that procd gives up on could not end the state any more.
+                self.assertEqual(lines.count('respawn 3600 5 0'), len(expected))
+        self.assertEqual(self.execute('-c', script + 'service_triggers').stdout, 'tr3600_mesh wireless\n')
+        self.assertIn('START=99\n', init.read_text())
 
 
 # Answers of the kernel, one step per attempt to scan. Sleeping only leaves a note.

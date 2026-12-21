@@ -24,8 +24,12 @@ mesh_model() {
 	esac
 }
 
-# Wi-Fi sections of a type in their order. -X gives sections without a name one that netifd uses too.
-mesh_sections() { uci -q -X show wireless | sed -n "s/^wireless\.\([A-Za-z0-9_]*\)=$1\$/\1/p"; }
+# Sections of a type in their order, of Wi-Fi unless a config is given. -X gives
+# sections without a name one that netifd uses too.
+mesh_sections() { uci -q -X show "${2:-wireless}" | sed -n "s/^${2:-wireless}\.\([A-Za-z0-9_]*\)=$1\$/\1/p"; }
+
+# A main router is a standalone one with satellites.
+mesh_has_satellites() { [ -n "$(mesh_sections satellite tr3600_mesh)" ]; }
 
 # The wifi-device of a band, 2g or 5g.
 mesh_radio() {

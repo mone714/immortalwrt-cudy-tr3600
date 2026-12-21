@@ -12,7 +12,14 @@ usage() {
 	exit 2
 }
 
-for name in common fresh main satellite dfs; do
+fail() {
+	echo "tr3600-mesh: $1" >&2
+	exit 1
+}
+
+[ -f "$LIB/common.sh" ] || fail "$LIB/common.sh is missing"
+. "$LIB/common.sh"
+for name in fresh main satellite dfs; do
 	[ ! -f "$LIB/$name.sh" ] || . "$LIB/$name.sh"
 done
 
@@ -20,10 +27,12 @@ command=$1
 [ $# -eq 0 ] || shift
 case "$command" in
 	daemon)
-		case "$(mesh_state)" in
+		state=$(mesh_state)
+		case "$state" in
 			fresh) fresh_loop ;;
 			joining) fresh_continue ;;
 			standalone) main_loop ;;
+			*) fail "no daemon for the state '$state'" ;;
 		esac ;;
 	advertise) mesh_advertise "$@" ;;
 	scan) main_scan ;;

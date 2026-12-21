@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs on the first start after every flash, and before 99-tr3600 and
+# 99-default-settings leave the notes that tell a new router from a used one.
+. /usr/lib/tr3600-mesh/common.sh
+. /usr/lib/tr3600-mesh/fresh.sh
+
+fresh_detect
+decided=$?
+# Every new image starts usteer again. It is only of use in a mesh.
+[ "$(mesh_state)" = satellite ] || mesh_has_satellites ||
+	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer disable
+exit $decided
