@@ -29,6 +29,10 @@ on:
         description: HTTPS DNS 代理
         type: boolean
         default: false
+      ddns:
+        description: 动态域名 DDNS（Cloudflare、阿里云、腾讯云 DNSPod 等）
+        type: boolean
+        default: false
       istore:
         description: iStore 应用商店（网络向导需要它）
         type: boolean

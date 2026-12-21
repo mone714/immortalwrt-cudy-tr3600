@@ -422,6 +422,86 @@ function system_status() {
 	};
 }
 
+// DDNS-Go keeps its settings in YAML: ImmortalWrt's package in the first file,
+// that of sirpdboy in the second.
+const DDNS_GO = [ '/etc/ddns-go/config.yaml', '/etc/ddns-go/ddns-go-config.yaml' ];
+
+// "sub:root" names the root domain apart; "?..." adds settings for the provider.
+function ddns_go_name(entry) {
+	let name = entry;
+	if (length(name) > 1 && index(`"'`, substr(name, 0, 1)) >= 0 && substr(name, -1) == substr(name, 0, 1))
+		name = substr(name, 1, length(name) - 2);
+	name = split(trim(name), '?')[0];
+	const parts = split(name, ':');
+	if (length(parts) != 2)
+		return name;
+	return parts[0] == '' || parts[0] == '@' ? parts[1] : `${parts[0]}.${parts[1]}`;
+}
+
+// Reads only what is needed of the YAML: the domains of each ipv4 or ipv6 block
+// whose "enable" is true, in the order they are written.
+function ddns_go_domains(yaml) {
+	const found = [];
+	let block, list, enabled, names;
+	const close = () => {
+		if (block != null && enabled)
+			for (let name in names)
+				push(found, name);
+		block = list = null;
+	};
+	for (let line in split(yaml ?? '', '\n')) {
+		const parts = match(line, /^( *)(- +)?(.*)$/);
+		parts[3] = trim(parts[3]);
+		if (parts[3] == '' || substr(parts[3], 0, 1) == '#')
+			continue;
+		let depth = length(parts[1]);
+		if (list != null && parts[2] && depth >= list) {
+			const name = ddns_go_name(parts[3]);
+			if (name != '')
+				push(names, name);
+			continue;
+		}
+		// A list item that starts a mapping sits as deep as the mapping's keys.
+		depth += length(parts[2] ?? '');
+		list = list != null && depth > list ? list : null;
+		if (block != null && depth <= block)
+			close();
+		if (match(parts[3], /^ipv[46]:$/)) {
+			block = depth;
+			enabled = false;
+			names = [];
+		}
+		else if (block != null && match(parts[3], /^enable: *true$/))
+			enabled = true;
+		else if (block != null && parts[3] == 'domains:')
+			list = depth;
+	}
+	close();
+	return found;
+}
+
+// The domain of the first dynamic DNS client that is switched on: the one of
+// LuCI (ddns-scripts), DDNS-Go or AliDDNS.
+function ddns_domain(uci) {
+	let domain;
+	uci.foreach('ddns', 'service', service => {
+		if (service.enabled == '1' && service.lookup_host)
+			domain ??= service.lookup_host;
+	});
+	if (!domain && uci.get('ddns-go', 'config', 'enabled') == '1')
+		for (let path in DDNS_GO) {
+			domain = ddns_go_domains(readfile(path))[0];
+			if (domain)
+				break;
+		}
+	if (!domain && uci.get('aliddns', 'base', 'enable') == '1') {
+		const root = uci.get('aliddns', 'base', 'main_domain'), sub = uci.get('aliddns', 'base', 'sub_domain');
+		if (root)
+			domain = sub && sub != '@' ? `${sub}.${root}` : root;
+	}
+	return domain || null;
+}
+
 function status() {
 	const interfaces = ask('network.interface', 'dump')?.interface, uci = cursor();
 	// Without netifd everything would look unplugged. No answer is closer to the truth.
@@ -430,11 +510,7 @@ function status() {
 	const wan = filter(interfaces, item => item.interface == 'wan')[0];
 	const usb = filter(interfaces, item => item.interface == 'usbwan')[0];
 	const exit = exit_line(uci, interfaces);
-	let domain;
-	uci.foreach('ddns', 'service', service => {
-		if (service.enabled == '1')
-			domain ??= service.lookup_host;
-	});
+	const domain = ddns_domain(uci);
 	return {
 		system: system_status(),
 		wan: {

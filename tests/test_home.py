@@ -276,6 +276,70 @@ class Backend(unittest.TestCase):
         result, = self.run_steps()
         self.assertEqual([result[key]['down'] for key in ('exit', 'wan')], [9000, 9000])
 
+    def domain(self, uci, files={}):
+        for path, text in files.items():
+            self.write(path, text)
+        self.state['uci'].update(uci)
+        result, = self.run_steps()
+        return result['domain']
+
+    def test_domain_of_the_luci_ddns_client(self):
+        sample = {'.type': 'service', 'lookup_host': 'yourhost.example.com'}
+        self.assertIsNone(self.domain({'ddns': {'myddns_ipv4': sample}}))
+        self.assertEqual(self.domain({'ddns': {'myddns_ipv4': sample, 'home': {
+            '.type': 'service', 'enabled': '1', 'lookup_host': 'home.example.com'}}}), 'home.example.com')
+
+    # As DDNS-Go 6 writes it: the first entry is switched off, the second
+    # names its root domain apart and carries settings for the provider.
+    DDNS_GO = """dnsconf:
+    - name: ""
+      ipv4:
+        enable: false
+        domains:
+            - off.example.com
+      ipv6:
+        enable: false
+        domains:
+            - ""
+      dns:
+        name: alidns
+    - name: second
+      ipv4:
+        enable: true
+        gettype: url
+        url: https://example.org/ip#addr
+        domains:
+            - "nas:example.net?Line=default"
+            - other.example.net
+      ipv6:
+        enable: true
+        domains: []
+user:
+    username: admin
+"""
+
+    def test_domain_of_ddns_go(self):
+        on = {'ddns-go': {'config': {'.type': 'ddns-go', 'enabled': '1'}}}
+        self.assertEqual(self.domain(on, {'etc/ddns-go/config.yaml': self.DDNS_GO}), 'nas.example.net')
+        self.assertIsNone(self.domain({'ddns-go': {'config': {'.type': 'ddns-go', 'enabled': '0'}}}))
+
+    def test_domain_of_ddns_go_from_sirpdboy_in_the_old_layout(self):
+        old = 'ipv4:\n  enable: false\n  domains:\n  - v4.example.com\nipv6:\n  enable: true\n  domains:\n  - "@:example.com"\ndns:\n  name: cloudflare\n'
+        self.assertEqual(self.domain({'ddns-go': {'config': {'.type': 'basic', 'enabled': '1'}}},
+                                     {'etc/ddns-go/ddns-go-config.yaml': old}), 'example.com')
+
+    def test_domain_of_aliddns(self):
+        base = {'.type': 'base', 'enable': '1', 'main_domain': 'example.com', 'sub_domain': 'home'}
+        self.assertEqual(self.domain({'aliddns': {'base': base}}), 'home.example.com')
+        self.assertEqual(self.domain({'aliddns': {'base': {**base, 'sub_domain': '@'}}}), 'example.com')
+        self.assertIsNone(self.domain({'aliddns': {'base': {**base, 'enable': '0'}}}))
+
+    def test_luci_ddns_client_comes_first(self):
+        self.assertEqual(self.domain({
+            'ddns': {'home': {'.type': 'service', 'enabled': '1', 'lookup_host': 'home.example.com'}},
+            'aliddns': {'base': {'.type': 'base', 'enable': '1', 'main_domain': 'example.com', 'sub_domain': 'ali'}},
+        }), 'home.example.com')
+
     def test_failover_moves_the_exit_to_the_modem(self):
         self.modem()
         self.routes(('eth0', 100), ('eth2', 200), ('eth2', 1))

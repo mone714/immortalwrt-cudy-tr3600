@@ -35,6 +35,12 @@
     "packages": ["luci-app-https-dns-proxy", "https-dns-proxy"],
     "files": ["usr/sbin/https-dns-proxy", "etc/init.d/https-dns-proxy"]
   },
+  "ddns": {
+    "title": "动态域名 DDNS（Cloudflare、阿里云、腾讯云 DNSPod 等）",
+    "default": false,
+    "packages": ["luci-app-ddns", "ddns-scripts", "ddns-scripts-services", "ddns-scripts-cloudflare", "ddns-scripts-aliyun", "ddns-scripts-dnspod-v3"],
+    "files": ["etc/init.d/ddns", "usr/lib/ddns/dynamic_dns_updater.sh", "www/luci-static/resources/view/ddns/overview.js", "usr/lib/ddns/update_cloudflare_com_v4.sh", "usr/lib/ddns/update_aliyun_com.sh", "usr/lib/ddns/update_dnspod_cn_v3.sh"]
+  },
   "istore": {
     "title": "iStore 应用商店（网络向导需要它）",
     "default": true,

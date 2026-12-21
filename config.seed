@@ -75,6 +75,13 @@ CONFIG_PACKAGE_luci-app-tr3600-home=y
 # https_dns_proxy: HTTPS DNS 代理
 # CONFIG_PACKAGE_luci-app-https-dns-proxy is not set
 # CONFIG_PACKAGE_https-dns-proxy is not set
+# ddns: 动态域名 DDNS（Cloudflare、阿里云、腾讯云 DNSPod 等）
+# CONFIG_PACKAGE_luci-app-ddns is not set
+# CONFIG_PACKAGE_ddns-scripts is not set
+# CONFIG_PACKAGE_ddns-scripts-services is not set
+# CONFIG_PACKAGE_ddns-scripts-cloudflare is not set
+# CONFIG_PACKAGE_ddns-scripts-aliyun is not set
+# CONFIG_PACKAGE_ddns-scripts-dnspod-v3 is not set
 # istore: iStore 应用商店（网络向导需要它）
 CONFIG_PACKAGE_luci-app-store=y
 # quickstart: 网络向导（网口配置、磁盘阵列、S.M.A.R.T.）

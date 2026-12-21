@@ -66,6 +66,7 @@
 | WireGuard | VPN | `wireguard` | 否 |
 | AdGuard Home | 去广告 | `adguardhome` | 否 |
 | HTTPS DNS 代理 | 加密 DNS | `https_dns_proxy` | 否 |
+| 动态域名（DDNS） | 用域名从外网访问家里，支持 Cloudflare、阿里云、腾讯云 DNSPod 等 | `ddns` | 否 |
 | iStore | 应用商店 | `istore` | **是** |
 | 网络向导 | 网口配置、磁盘阵列、硬盘健康监测 | `quickstart` | 否 |
 | Run 安装器 | 安装 `.run` 软件包 | `run_installer` | **是** |
@@ -79,6 +80,7 @@
 - 网络向导离不开 iStore，勾选它会自动带上 iStore。
 - OpenClash、ZeroTier 和 HTTPS DNS 代理开机默认不启用，配置好后自己打开。
 - OpenClash、AdGuard Home 和 HTTPS DNS 代理都会接管 DNS，建议一次只启用一个。
+- 首页“网络连接”里的“动态域名”一行，显示第一个已启用的动态域名：先看本固件的动态域名（DDNS），再看从 iStore 安装的 DDNS-Go 和 AliDDNS。都没有启用时，这一行不显示。
 - 首页、风扇控制（仅 TR3600）、fuckme 主题、防火墙、软件包管理和 ext4、exFAT、FAT、NTFS 硬盘支持固定编入，不用勾选。
 
 ## 用 GitHub Actions 编译

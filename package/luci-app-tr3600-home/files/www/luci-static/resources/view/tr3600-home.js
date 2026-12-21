@@ -74,7 +74,7 @@ ${node('usb', 'usb', 'USB 上网')}</div>
 <div class="plot" data-k="plot" tabindex="0" role="img"><svg data-k="chart"></svg><div class="tip" data-k="tip" aria-live="polite" hidden></div></div>
 <div class="sum" data-k="summary"></div><div class="foot" data-k="foot"><div class="t" data-k="strip"></div><div class="lg" data-k="legend"></div></div></div></section>
 <div class="two"><section class="p"><h3>网络连接</h3><dl class="kv">
-${entry('当前出口', 'exit')}${entry('外网 IPv4', 'ipv4')}${entry('IPv6', 'ipv6')}${entry('DNS', 'dns')}${entry('远程域名', 'domain')}</dl></section>
+${entry('当前出口', 'exit')}${entry('外网 IPv4', 'ipv4')}${entry('IPv6', 'ipv6')}${entry('DNS', 'dns')}${entry('动态域名', 'domain')}</dl></section>
 <section class="p"><h3>路由器</h3><dl class="kv">
 ${entry('设备型号', 'model')}${entry('系统时间', 'time')}${entry('占用', 'load')}${entry('温度', 'heat')}${entry('风扇', 'fan')}${entry('USB 硬盘', 'disks')}
 <div><dt>固件</dt><dd><span data-k="firmware"></span><small data-k="kernel"></small></dd></div></dl></section></div></div>`;
@@ -891,7 +891,8 @@ function updateCards() {
 		ui.dns._value = joined;
 		ui.dns.replaceChildren(...(servers.length ? servers : ['未获取']).map(server => Object.assign(document.createElement('span'), { className: servers.length ? 'pill' : '', textContent: server })));
 	}
-	text(ui.domain, status.domain ?? '未设置');
+	text(ui.domain, status.domain ?? '');
+	show('domain', !!status.domain);
 
 	text(ui.model, system.model);
 	const spent = ticks && system.cpu.total - ticks.total;
