@@ -64,6 +64,10 @@ on:
         description: Samba 文件共享
         type: boolean
         default: false
+      mesh:
+        description: Mesh 组网（主路由搜索并添加子路由）
+        type: boolean
+        default: false
       acceleration:
         description: 网络加速（WED 无线硬件加速，实验性）
         type: boolean

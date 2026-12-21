@@ -1,0 +1,3 @@
+config node 'node'
+
+config main 'main'

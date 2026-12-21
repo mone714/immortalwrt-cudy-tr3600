@@ -1,0 +1,43 @@
+#!/bin/sh
+# Entry point of the mesh. The work is done by the functions in LIB.
+LIB=/usr/lib/tr3600-mesh
+
+usage() {
+	cat >&2 <<-END
+		usage: tr3600-mesh <command>
+		main router:   scan, add <bssid>, progress, status, sync [id], reboot <id>, remove <id>, forget <id>, restore160
+		satellite:     apply (settings on stdin), report, leave
+		service:       daemon, radar, advertise on|off
+	END
+	exit 2
+}
+
+for name in common fresh main satellite dfs; do
+	[ ! -f "$LIB/$name.sh" ] || . "$LIB/$name.sh"
+done
+
+command=$1
+[ $# -eq 0 ] || shift
+case "$command" in
+	daemon)
+		case "$(mesh_state)" in
+			fresh) fresh_loop ;;
+			joining) fresh_continue ;;
+			standalone) main_loop ;;
+		esac ;;
+	advertise) mesh_advertise "$@" ;;
+	scan) main_scan ;;
+	add) main_add "$@" ;;
+	progress) main_progress ;;
+	status) main_status ;;
+	sync) main_sync "$@" ;;
+	reboot) main_reboot "$@" ;;
+	remove) main_remove "$@" ;;
+	forget) main_forget "$@" ;;
+	restore160) dfs_restore ;;
+	apply) satellite_apply ;;
+	report) satellite_report ;;
+	leave) satellite_leave ;;
+	radar) dfs_watch ;;
+	*) usage ;;
+esac
