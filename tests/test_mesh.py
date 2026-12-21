@@ -1,7 +1,12 @@
-"""Run the mesh scripts on a fake router: its commands and paths are below a temporary folder."""
+"""Run the mesh scripts on a fake router: its commands and paths are below a temporary folder.
+
+The scan program needs the ucode interpreter; set UCODE to a command if it is not in PATH.
+"""
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +18,7 @@ FILES = ROOT / 'package/luci-app-tr3600-mesh/files'
 sys.path.insert(0, str(ROOT / 'scripts'))
 from select_features import FEATURES, render, selected
 
+UCODE = shlex.split(os.environ.get('UCODE', 'ucode'))
 SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 # The places the scripts use on a router. Longer names that start with one of them count too.
@@ -266,6 +272,10 @@ class MeshShell(unittest.TestCase):
         """Run /usr/libexec/tr3600-mesh."""
         return self.execute(self.root / 'usr/libexec/tr3600-mesh', command, *args, stdin=stdin)
 
+    def run_common(self, code, *args, stdin=''):
+        """Run a line of shell that uses the functions of common.sh."""
+        return self.execute('-c', f'. "{self.root}/usr/lib/tr3600-mesh/common.sh"\n{code}', 'sh', *args, stdin=stdin)
+
 
 class Package(MeshShell):
     def test_feature_is_optional_and_off_by_default(self):
@@ -287,6 +297,160 @@ class Package(MeshShell):
     def test_settings_survive_an_upgrade(self):
         self.assertIn('/etc/config/tr3600_mesh\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
         self.assertEqual((FILES / 'lib/upgrade/keep.d/luci-app-tr3600-mesh').read_text(), '/etc/tr3600-mesh/\n')
+
+
+class Common(MeshShell):
+    WIRELESS = {
+        'wireless.radio0': 'wifi-device', 'wireless.radio0.band': '2g',
+        'wireless.radio1': 'wifi-device', 'wireless.radio1.band': '5g',
+        'wireless.mesh_pair': 'wifi-iface', 'wireless.mesh_pair.device': 'radio1', 'wireless.mesh_pair.mode': 'ap',
+        'wireless.uplink': 'wifi-iface', 'wireless.uplink.device': 'radio1', 'wireless.uplink.mode': 'sta',
+        'wireless.default_radio1': 'wifi-iface', 'wireless.default_radio1.device': 'radio1', 'wireless.default_radio1.mode': 'ap',
+        'wireless.default_radio1.ssid': "wireless.x=wifi-iface\nit's; a = b",
+        'wireless.guest': 'wifi-iface', 'wireless.guest.device': 'radio1', 'wireless.guest.mode': 'ap',
+        'wireless.mesh_bh': 'wifi-iface', 'wireless.mesh_bh.device': 'radio1', 'wireless.mesh_bh.mode': 'ap',
+    }
+
+    def printed(self, code, *args):
+        result = self.run_common(code, *args)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout
+
+    def test_ie_hex(self):
+        self.assertEqual(self.printed('mesh_ie_hex "$1"', '1;fresh;tr3000').strip(), 'dd120254526d313b66726573683b747233303030')
+
+    def test_payload_with_separators_is_rejected(self):
+        longest = self.printed('mesh_ie_hex "$1"', 'x' * 200).strip()
+        self.assertEqual((longest[:12], len(longest)), ('ddcc0254526d', 412))
+        for payload in ('', 'x' * 201, '1;fresh\n', '1;\nfresh', '1;fresh\ttr3600', '1;路由'):
+            with self.subTest(payload=payload):
+                result = self.run_common('mesh_ie_hex "$1"', payload)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+
+    def test_scan_passes_the_routers_on(self):
+        self.write('usr/libexec/tr3600-mesh-scan', '#!/bin/sh\nprintf "%s\\t-48\\t1;fresh;tr3600\\n" "$1"\n', 0o755)
+        self.assertEqual(self.printed('mesh_scan "$1"', 'phy0.1-ap0'), 'phy0.1-ap0\t-48\t1;fresh;tr3600\n')
+
+    def test_scan_failure_is_not_an_empty_result(self):
+        self.write('usr/libexec/tr3600-mesh-scan', '#!/bin/sh\nexit 1\n', 0o755)
+        self.assertNotEqual(self.run_common('mesh_scan phy0.1-ap0').returncode, 0)
+
+    def test_fronthaul_and_radio_lookup(self):
+        self.configure(self.WIRELESS)
+        self.assertEqual([self.printed(f'mesh_radio {band}') for band in ('2g', '5g')], ['radio0\n', 'radio1\n'])
+        self.assertEqual(self.printed('mesh_fronthaul 5g'), 'default_radio1\n')
+        for code in ('mesh_fronthaul 2g', 'mesh_radio 6g', 'mesh_fronthaul 6g'):
+            result = self.run_common(code)
+            self.assertNotEqual(result.returncode, 0, code)
+            self.assertEqual(result.stdout, '')
+
+    def test_fronthaul_without_a_name_or_on_two_radios(self):
+        self.configure({**{name: value for name, value in self.WIRELESS.items() if name.startswith('wireless.radio')},
+                        'wireless.cfg033579': 'wifi-iface', 'wireless.cfg033579.device': ['radio0', 'radio1'], 'wireless.cfg033579.mode': 'ap'})
+        self.assertEqual([self.printed(f'mesh_fronthaul {band}') for band in ('2g', '5g')], ['cfg033579\n'] * 2)
+
+    def test_ifname(self):
+        self.answer({'network.wireless status': {
+            'radio0': {'up': True, 'interfaces': [{'section': 'default_radio0', 'ifname': 'phy0.0-ap0'}]},
+            'radio1': {'up': True, 'interfaces': [{'section': 'default_radio1', 'ifname': 'phy0.1-ap0'}, {'section': 'mesh_bh'}]}}})
+        self.assertEqual(self.printed('mesh_ifname default_radio1'), 'phy0.1-ap0\n')
+        for section in ('mesh_bh', 'gone'):
+            self.assertNotEqual(self.run_common(f'mesh_ifname {section}').returncode, 0)
+
+    def test_model(self):
+        for board, model in (('cudy,tr3000-256mb-v1', 'tr3000'), ('cudy,tr3600-v1', 'tr3600'), ('generic', 'tr3600')):
+            self.write('tmp/sysinfo/board_name', board + '\n')
+            self.assertEqual(self.printed('mesh_model'), model + '\n')
+
+    def test_state(self):
+        self.assertNotEqual(self.run_common('mesh_state').returncode, 0)
+        self.configure({'tr3600_mesh.node': 'node', 'tr3600_mesh.node.state': 'fresh'})
+        self.assertEqual(self.printed('mesh_state'), 'fresh\n')
+
+
+# Answers of the kernel, one step per attempt to scan. Sleeping only leaves a note.
+FAKE_NL80211 = r"""
+const FAKE = json(`%s`);
+let TRIED = 0, FAILED = null;
+const sleep = ms => warn(`sleep ${ms}\n`);
+const nl80211 = {
+	const: { NLM_F_DUMP: 768, NL80211_CMD_GET_WIPHY: 1, NL80211_CMD_GET_INTERFACE: 5, NL80211_CMD_GET_SCAN: 32,
+		NL80211_CMD_TRIGGER_SCAN: 33, NL80211_CMD_NEW_SCAN_RESULTS: 34, NL80211_CMD_SCAN_ABORTED: 35, NL80211_SCAN_FLAG_AP: 4 },
+	error: () => { const last = FAILED; FAILED = null; return last; },
+	waitfor: (commands, timeout) => {
+		if (type(timeout) != 'int')
+			die('the timeout must be an integer');
+		const event = timeout ? shift(FAKE.events) : null;
+		if (!event)
+			FAILED = 'No event received';
+		return event;
+	},
+	request: (command, flags, query) => {
+		if (command == 5)
+			return query.dev == 'phy0.1-ap0' ? { wiphy: 0 } : null;
+		if (command == 1)
+			return query.wiphy === 0 && flags == 768 && query.split_wiphy_dump ? { wiphy_bands: [ { freqs: [ { freq: 2412 } ] }, { freqs: [ null, { freq: 5180 }, { freq: 5745 } ] } ] } : null;
+		if (command == 33) {
+			if (sprintf('%%J', query) != '{ "dev": "phy0.1-ap0", "scan_flags": 4, "scan_ssids": [ "" ], "scan_frequencies": [ 5180, 5745 ] }')
+				die(sprintf('unexpected scan %%J', query));
+			FAILED = FAKE.triggers[TRIED++];
+			return FAILED ? null : true;
+		}
+		FAILED = FAKE.problem;
+		return FAILED ? null : FAKE.bss;
+	}
+};
+"""
+
+
+@unittest.skipUnless(shutil.which(UCODE[0]), 'ucode interpreter not found')
+class Scan(MeshShell):
+    BSSID = [':'.join(['02', '00', '00', '00', '00', f'{n:02x}']) for n in range(16)]
+    DONE = {'cmd': 34, 'msg': {'dev': 'phy0.1-ap0'}}
+
+    def bss(self, number, *elements, signal=-4850):
+        return {'bss': {'bssid': self.BSSID[number], 'signal_mbm': signal, 'frequency': 5180, 'information_elements': [
+            {'type': 0, 'data': 'Home; "x"'}, *({'type': kind, 'data': data} for kind, data in elements)]}}
+
+    def scan(self, *bss, events=(DONE,), triggers=(None,), problem=None, dev='phy0.1-ap0'):
+        source = (self.root / 'usr/libexec/tr3600-mesh-scan').read_text(encoding='utf-8')
+        real = "import * as nl80211 from 'nl80211';\n"
+        self.assertIn(real, source)
+        # Backslashes and ${ mean something inside a template.
+        fake = json.dumps({'bss': bss or None, 'events': events, 'triggers': triggers, 'problem': problem}).replace('\\', '\\\\')
+        self.write('scan.uc', source.replace(real, FAKE_NL80211 % fake))
+        return subprocess.run([*UCODE, str(self.root / 'scan.uc'), dev], capture_output=True, encoding='utf-8', timeout=60)
+
+    def test_scan_finds_only_marked_routers(self):
+        invite = f'1;invite;{self.BSSID[9]};0a1b2c3d;00'
+        result = self.scan(
+            self.bss(1), self.bss(2, (221, '\x02TSm1;fresh;tr3600')), self.bss(3, (221, '\x02TRn1;fresh;tr3600')),
+            self.bss(4, (220, '\x02TRm1;fresh;tr3600')), self.bss(5, (221, '\x02TRm')), self.bss(6, (221, '\x02TR')),
+            *(self.bss(7, (221, f'\x02TRm1;fresh{bad}tr3600')) for bad in ('\n', '\t', '\0', '\x7f', 'é')),
+            self.bss(8, (221, '\x00Pr1'), (221, '\x02TRm1;fresh;tr3000'), (221, 'x')), self.bss(10, (221, '\x02TRm' + invite), signal=-7100))
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(result.stdout, f'{self.BSSID[8]}\t-48\t1;fresh;tr3000\n{self.BSSID[10]}\t-71\t{invite}\n')
+
+    def test_nobody_around_is_not_an_error(self):
+        result = self.scan()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+
+    def test_a_busy_radio_is_asked_again(self):
+        result = self.scan(triggers=['Object busy'] * 3 + [None])
+        self.assertEqual((result.returncode, result.stderr), (0, 'sleep 2000\n' * 3))
+        result = self.scan(triggers=['Object busy'] * 4)
+        self.assertEqual((result.returncode, result.stderr.count('sleep 2000\n')), (1, 3))
+
+    def test_a_scan_that_did_not_work_fails(self):
+        other = {'cmd': 34, 'msg': {'dev': 'phy0.0-ap0'}}
+        for case in ({'triggers': ['Not supported']}, {'events': []}, {'events': [other]}, {'dev': 'gone'},
+                     {'events': [{**self.DONE, 'cmd': 35}]}, {'problem': 'Interrupted reply'}):
+            with self.subTest(case=case):
+                result = self.scan(self.bss(8, (221, '\x02TRm1;fresh;tr3000')), **case)
+                self.assertEqual((result.returncode, result.stdout), (1, ''))
+                self.assertRegex(result.stderr, '^tr3600-mesh-scan: .+\n$')
+        self.assertEqual(self.scan(events=[other, self.DONE]).returncode, 0)
 
 
 if __name__ == '__main__':

@@ -95,7 +95,7 @@
     "title": "Mesh 组网（主路由搜索并添加子路由）",
     "default": false,
     "packages": ["luci-app-tr3600-mesh", "usteer"],
-    "files": ["usr/libexec/tr3600-mesh", "usr/lib/tr3600-mesh/common.sh", "etc/init.d/tr3600-mesh", "usr/libexec/rpcd/tr3600.mesh", "www/luci-static/resources/view/network/tr3600-mesh.js"]
+    "files": ["usr/libexec/tr3600-mesh", "usr/libexec/tr3600-mesh-scan", "usr/lib/tr3600-mesh/common.sh", "etc/init.d/tr3600-mesh", "usr/libexec/rpcd/tr3600.mesh", "www/luci-static/resources/view/network/tr3600-mesh.js"]
   },
   "acceleration": {
     "title": "网络加速（WED 无线硬件加速，实验性）",

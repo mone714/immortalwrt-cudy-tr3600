@@ -11,7 +11,7 @@ define Package/luci-app-tr3600-mesh
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Mesh of Cudy TR3600 and TR3000 routers
-  DEPENDS:=+luci-base +rpcd +iw +ustp +usteer +dropbear
+  DEPENDS:=+luci-base +rpcd +iw +ustp +usteer +dropbear +ucode +ucode-mod-nl80211
   PKGARCH:=all
 endef
 

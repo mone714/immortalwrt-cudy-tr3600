@@ -1,0 +1,57 @@
+# Shared by the main router and the satellites; sourced, not run.
+
+# The vendor element that carries a payload, as hostapd takes it. The scan drops
+# everything but printable ASCII, so nothing else may be sent.
+mesh_ie_hex() {
+	local LC_ALL=C hex
+	case "$1" in ''|*[!\ -~]*) return 1 ;; esac
+	[ "${#1}" -le 200 ] || return 1
+	hex=$(printf '%s' "$1" | hexdump -v -e '/1 "%02x"')
+	# hostapd would not start the radio with half an element.
+	[ "${#hex}" -eq $((${#1} * 2)) ] || return 1
+	printf 'dd%02x0254526d%s\n' $((${#1} + 4)) "$hex"
+}
+
+# Marked routers near a 5 GHz interface: <bssid> TAB <signal> TAB <payload>. Fails if it could not look.
+mesh_scan() { /usr/libexec/tr3600-mesh-scan "$1"; }
+
+mesh_state() { uci -q get tr3600_mesh.node.state; }
+
+mesh_model() {
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+		cudy,tr3000-*) echo tr3000 ;;
+		*) echo tr3600 ;;
+	esac
+}
+
+# Wi-Fi sections of a type in their order. -X gives sections without a name one that netifd uses too.
+mesh_sections() { uci -q -X show wireless | sed -n "s/^wireless\.\([A-Za-z0-9_]*\)=$1\$/\1/p"; }
+
+# The wifi-device of a band, 2g or 5g.
+mesh_radio() {
+	local section
+	for section in $(mesh_sections wifi-device); do
+		[ "$(uci -q get "wireless.$section.band")" = "$1" ] || continue
+		echo "$section"
+		return 0
+	done
+	return 1
+}
+
+# The wifi-iface of the user's main Wi-Fi on a band.
+mesh_fronthaul() {
+	local radio section
+	radio=$(mesh_radio "$1") || return 1
+	for section in $(mesh_sections wifi-iface); do
+		case "$section" in mesh_*) continue ;; esac
+		[ "$(uci -q get "wireless.$section.mode")" = ap ] || continue
+		# A Wi-Fi 7 network may be on several radios.
+		case " $(uci -q get "wireless.$section.device") " in
+			*" $radio "*) echo "$section"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+# The interface that runs a wifi-iface. Fails while there is none.
+mesh_ifname() { ubus call network.wireless status 2>/dev/null | jsonfilter -q -l 1 -e "@[*].interfaces[@.section=\"$1\"].ifname"; }

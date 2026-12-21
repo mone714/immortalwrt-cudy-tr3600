@@ -1,0 +1,101 @@
+#!/usr/bin/ucode
+// Scan 5 GHz and print the routers that carry the mark of this firmware's mesh:
+// BSSID, signal in dBm and payload, separated by tabs. The iw of the image does
+// not print vendor elements. A scan that did not take place is an error, so that
+// nobody takes it for an empty neighbourhood.
+'use strict';
+
+import * as nl80211 from 'nl80211';
+
+const NL = nl80211.const;
+const DONE = [ NL.NL80211_CMD_NEW_SCAN_RESULTS, NL.NL80211_CMD_SCAN_ABORTED ];
+const VENDOR = 221, MARK = '\x02TRm';
+const RETRIES = 3, PAUSE = 2000, TIMEOUT = 15000;
+
+function fail(text) {
+	warn(`tr3600-mesh-scan: ${text}\n`);
+	exit(1);
+}
+
+function now() {
+	const time = clock(true);
+	return time[0] * 1000 + int(time[1] / 1000000);
+}
+
+// Anyone can send a mark. Text that could pass for another line or field is no payload.
+function payload(element) {
+	if (element.type != VENDOR || substr(element.data, 0, length(MARK)) != MARK)
+		return null;
+	const text = substr(element.data, length(MARK));
+	for (let i = 0; i < length(text); i++)
+		if (ord(text, i) < 32 || ord(text, i) > 126)
+			return null;
+	return text;
+}
+
+function marked(list) {
+	const lines = [];
+	for (let entry in list)
+		for (let element in entry.bss?.information_elements) {
+			const text = payload(element);
+			if (text)
+				push(lines, `${lc(entry.bss.bssid)}\t${int(entry.bss.signal_mbm / 100)}\t${text}\n`);
+		}
+	return join('', lines);
+}
+
+// The TR3600 has one phy for both bands.
+function frequencies(dev) {
+	const wiphy = nl80211.request(NL.NL80211_CMD_GET_INTERFACE, 0, { dev })?.wiphy;
+	if (wiphy == null)
+		return [];
+	const phy = nl80211.request(NL.NL80211_CMD_GET_WIPHY, NL.NLM_F_DUMP, { wiphy, split_wiphy_dump: true });
+	return filter(map(phy?.wiphy_bands?.[1]?.freqs ?? [], item => item?.freq), freq => freq != null);
+}
+
+// Start to listen, and forget events and errors from before.
+function drain() {
+	while (nl80211.waitfor(DONE, 0))
+		;
+	nl80211.error();
+}
+
+function trigger(dev, scan_frequencies) {
+	for (let left = RETRIES; ; left--) {
+		drain();
+		nl80211.request(NL.NL80211_CMD_TRIGGER_SCAN, 0, { dev, scan_flags: NL.NL80211_SCAN_FLAG_AP, scan_ssids: [ '' ], scan_frequencies });
+		const problem = nl80211.error();
+		if (!problem)
+			return;
+		if (!left || !match(problem, /busy/i))
+			fail(`no scan on ${dev}: ${problem}`);
+		sleep(PAUSE);
+	}
+}
+
+function wait(dev) {
+	const deadline = now() + TIMEOUT;
+	for (let left = TIMEOUT; left > 0; left = deadline - now()) {
+		const event = nl80211.waitfor(DONE, left);
+		if (!event)
+			break;
+		if (event.msg?.dev == dev)
+			return event.cmd == NL.NL80211_CMD_NEW_SCAN_RESULTS;
+	}
+	return false;
+}
+
+const dev = ARGV[0];
+if (!dev)
+	fail('no interface given');
+const channels = frequencies(dev);
+if (!length(channels))
+	fail(`${dev} has no 5 GHz channels`);
+trigger(dev, channels);
+if (!wait(dev))
+	fail(`the scan on ${dev} did not finish`);
+const list = nl80211.request(NL.NL80211_CMD_GET_SCAN, NL.NLM_F_DUMP, { dev });
+const problem = nl80211.error();
+if (problem)
+	fail(`no results from ${dev}: ${problem}`);
+print(marked(list));
