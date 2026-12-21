@@ -1,0 +1,99 @@
+Subject: mediatek: fix a WAN port that is up but receives nothing
+
+Adds a kernel patch for the RTL8221B of both routers; see its own description.
+
+diff --git a/target/linux/mediatek/patches-6.18/998-net-phy-realtek-keep-RTL8221B-receiving.patch b/target/linux/mediatek/patches-6.18/998-net-phy-realtek-keep-RTL8221B-receiving.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/mediatek/patches-6.18/998-net-phy-realtek-keep-RTL8221B-receiving.patch
+@@ -0,0 +1,90 @@
++Subject: net: phy: realtek: keep RTL8221B receiving when its SerDes mode is lost
++
++Now and then the RTL8221B-VB-CG stayed in the HiSGMII mode it has after reset,
++although the driver had set 2500Base-X; its other settings were in place. The
++link was up and the router sent, but received nothing and got no address.
++
++Always write the mode and read it back, and turn in-band signalling off as the
++vendor's firmware does. With it off, traffic passes in either mode.
++---
++--- a/drivers/net/phy/realtek/realtek_main.c
+++++ b/drivers/net/phy/realtek/realtek_main.c
++@@ -1968,6 +1968,41 @@
++ 				      mask, val);
++ }
++ 
+++/* The PHY comes out of reset in HiSGMII mode. Always write the wanted mode, as
+++ * a read-modify-write skips the write when the read already returns it, and
+++ * read it back.
+++ */
+++static int rtl822xb_write_serdes_option_mode(struct phy_device *phydev, u16 mode)
+++{
+++	int i, ret, val;
+++
+++	for (i = 0; i < 5; i++) {
+++		val = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+++				   RTL822X_VND1_SERDES_OPTION);
+++		if (val < 0)
+++			return val;
+++
+++		val &= ~RTL822X_VND1_SERDES_OPTION_MODE_MASK;
+++		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1,
+++				    RTL822X_VND1_SERDES_OPTION, val | mode);
+++		if (ret < 0)
+++			return ret;
+++
+++		val = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+++				   RTL822X_VND1_SERDES_OPTION);
+++		if (val < 0)
+++			return val;
+++		if ((val & RTL822X_VND1_SERDES_OPTION_MODE_MASK) == mode)
+++			return 0;
+++
+++		phydev_warn(phydev, "SerDes mode is %#lx instead of %#x\n",
+++			    val & RTL822X_VND1_SERDES_OPTION_MODE_MASK, mode);
+++		usleep_range(10000, 11000);
+++	}
+++
+++	return 0;
+++}
+++
++ static int rtl822x_set_serdes_option_mode(struct phy_device *phydev, bool gen1)
++ {
++ 	bool has_2500, has_sgmii;
++@@ -2010,11 +2045,14 @@
++ 			return ret;
++ 	}
++ 
++-	ret = phy_modify_mmd_changed(phydev, MDIO_MMD_VEND1,
++-				     RTL822X_VND1_SERDES_OPTION,
++-				     RTL822X_VND1_SERDES_OPTION_MODE_MASK,
++-				     mode);
++-	if (gen1 || ret < 0)
+++	if (gen1)
+++		return phy_modify_mmd_changed(phydev, MDIO_MMD_VEND1,
+++					      RTL822X_VND1_SERDES_OPTION,
+++					      RTL822X_VND1_SERDES_OPTION_MODE_MASK,
+++					      mode);
+++
+++	ret = rtl822xb_write_serdes_option_mode(phydev, mode);
+++	if (ret < 0)
++ 		return ret;
++ 
++ 	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6a04, 0x0503);
++@@ -2033,6 +2071,16 @@
++ 	if (ret < 0)
++ 		return ret;
++ 
+++	/* phylink takes in-band signalling to be off at 2500Base-X and never
+++	 * configures it. After reset it is on, and in HiSGMII mode the PHY then
+++	 * passes nothing it receives to the MAC. Turn it off, as Cudy's own
+++	 * firmware does. phylink still sets it for SGMII.
+++	 */
+++	if (has_2500 && !phydev->is_on_sfp_module)
+++		return rtl822x_serdes_write(phydev,
+++					    RTL822X_VND1_SERDES_ADDR_AUTONEG,
+++					    RTL822X_VND1_SERDES_INBAND_DISABLE);
+++
++ 	return 0;
++ }
++ 
