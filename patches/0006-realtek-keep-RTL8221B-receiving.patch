@@ -6,19 +6,28 @@ diff --git a/target/linux/mediatek/patches-6.18/998-net-phy-realtek-keep-RTL8221
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/mediatek/patches-6.18/998-net-phy-realtek-keep-RTL8221B-receiving.patch
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,147 @@
 +Subject: net: phy: realtek: keep RTL8221B receiving when its SerDes mode is lost
 +
 +Now and then the RTL8221B-VB-CG stayed in the HiSGMII mode it has after reset,
 +although the driver had set 2500Base-X; its other settings were in place. The
 +link was up and the router sent, but received nothing and got no address.
 +
-+Always write the mode and read it back, and turn in-band signalling off as the
-+vendor's firmware does. With it off, traffic passes in either mode.
++Always write the mode and read it back, and turn in-band signalling off once the
++link is up, as the vendor's firmware does. With it off, traffic passes in either
++mode. This was seen to work on a TR3000 whose PHY had gone back to HiSGMII.
 +---
 +--- a/drivers/net/phy/realtek/realtek_main.c
 ++++ b/drivers/net/phy/realtek/realtek_main.c
-+@@ -1968,6 +1968,41 @@
++@@ -370,6 +370,7 @@
++ 
++ struct rtl822x_priv {
++ 	bool enable_aldps;
+++	bool inband_off;
++ };
++ 
++ static int rtl821x_read_page(struct phy_device *phydev)
++@@ -1968,6 +1969,41 @@
 + 				      mask, val);
 + }
 + 
@@ -60,7 +69,7 @@ new file mode 100644
 + static int rtl822x_set_serdes_option_mode(struct phy_device *phydev, bool gen1)
 + {
 + 	bool has_2500, has_sgmii;
-+@@ -2010,11 +2045,14 @@
++@@ -2010,11 +2046,14 @@
 + 			return ret;
 + 	}
 + 
@@ -80,20 +89,68 @@ new file mode 100644
 + 		return ret;
 + 
 + 	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6a04, 0x0503);
-+@@ -2033,6 +2071,16 @@
-+ 	if (ret < 0)
-+ 		return ret;
-+ 
-++	/* phylink takes in-band signalling to be off at 2500Base-X and never
-++	 * configures it. After reset it is on, and in HiSGMII mode the PHY then
-++	 * passes nothing it receives to the MAC. Turn it off, as Cudy's own
-++	 * firmware does. phylink still sets it for SGMII.
-++	 */
-++	if (has_2500 && !phydev->is_on_sfp_module)
-++		return rtl822x_serdes_write(phydev,
-++					    RTL822X_VND1_SERDES_ADDR_AUTONEG,
-++					    RTL822X_VND1_SERDES_INBAND_DISABLE);
-++
++@@ -2285,6 +2324,46 @@
 + 	return 0;
 + }
 + 
+++/* phylink takes in-band signalling to be off at 2500Base-X and never configures
+++ * it. After reset it is on, and in HiSGMII mode the PHY then passes nothing it
+++ * receives to the MAC. Turn it off, as Cudy's own firmware does. The SerDes
+++ * takes no commands before the PHY is powered up, so wait for the link. A
+++ * failure must not take the port down.
+++ */
+++static int rtl8221b_c45_read_status(struct phy_device *phydev)
+++{
+++	struct rtl822x_priv *priv = phydev->priv;
+++	int i, ret;
+++
+++	ret = rtl822xb_c45_read_status(phydev);
+++	if (ret < 0)
+++		return ret;
+++
+++	if (!phydev->link) {
+++		priv->inband_off = false;
+++		return 0;
+++	}
+++
+++	if (priv->inband_off || phydev->is_on_sfp_module ||
+++	    phydev->interface != PHY_INTERFACE_MODE_2500BASEX)
+++		return 0;
+++
+++	for (i = 0; i < 3; i++) {
+++		ret = rtl822x_serdes_write(phydev,
+++					   RTL822X_VND1_SERDES_ADDR_AUTONEG,
+++					   RTL822X_VND1_SERDES_INBAND_DISABLE);
+++		if (!ret) {
+++			priv->inband_off = true;
+++			return 0;
+++		}
+++	}
+++
+++	phydev_warn(phydev, "could not turn in-band signalling off: %pe\n",
+++		    ERR_PTR(ret));
+++
+++	return 0;
+++}
+++
++ static int rtl822xb_led_polarity_set(struct phy_device *phydev, int index,
++ 				     unsigned long modes)
++ {
++@@ -4001,7 +4080,7 @@
++ 		.get_rate_matching = rtl822xb_get_rate_matching,
++ 		.get_features	= rtl822x_c45_get_features,
++ 		.config_aneg	= rtl822x_c45_config_aneg,
++-		.read_status	= rtl822xb_c45_read_status,
+++		.read_status	= rtl8221b_c45_read_status,
++ 		.suspend	= genphy_c45_pma_suspend,
++ 		.resume		= rtlgen_c45_resume,
++ 		.read_page	= rtl821x_read_page,
++@@ -4025,7 +4104,7 @@
++ 		.get_rate_matching = rtl822xb_get_rate_matching,
++ 		.get_features	= rtl822x_c45_get_features,
++ 		.config_aneg	= rtl822x_c45_config_aneg,
++-		.read_status	= rtl822xb_c45_read_status,
+++		.read_status	= rtl8221b_c45_read_status,
++ 		.suspend	= genphy_c45_pma_suspend,
++ 		.resume		= rtlgen_c45_resume,
++ 		.read_page	= rtl821x_read_page,
