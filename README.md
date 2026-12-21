@@ -30,10 +30,11 @@
 | --- | --- |
 | 设备支持 | 设备树、闪存分区、两个 2.5G 网口、指示灯、按键、USB 3.0 和固件打包，依据 OpenWrt 的[待合并提交](https://github.com/openwrt/openwrt/pull/25860)改进 |
 | 有线网口 | 加入针对本机测出的节能以太网（EEE）问题的处理，见 [openwrt#25996](https://github.com/openwrt/openwrt/issues/25996) |
+| WAN 网口 | 修复偶尔显示已连接却收不到数据、拿不到地址的问题：两个机型共用的 RTL8221B 芯片复位后，工作模式偶尔会变回默认值。现在按 Cudy 原厂固件的做法关闭芯片与处理器之间的带内协商，两种模式下都能收发 |
 | 风扇 | 内核内置 5 档温控，另有可调曲线的控制程序和设置页面 |
 | Wi‑Fi | 修复首次启动后 Wi‑Fi 不开启；修复每次扫描 2.4G 时内核报错；2.4G 和 5G 默认同名 |
 | USB 上网 | 支持中兴 F40、F50 Pro 等上网卡、手机共享和 USB 网卡，有线断网时自动切换 |
-| OpenClash | 只修复配置页保存、应用时的报错，其余功能和界面与官方发布版相同 |
+| OpenClash | 修复配置页保存、应用时的报错；自带的 zashboard 和 metacubexd 面板换成两者官方的最新发布版（OpenClash 内置的版本落后约一年）。其余功能和界面与官方发布版相同 |
 | 网络向导 | 网口配置页可以把 USB 网卡和网线口一起用作 WAN |
 | 界面 | 自有的首页和 fuckme 主题，不安装 Argon |
 
@@ -60,7 +61,7 @@
 
 | 插件 | 用途 | 参数名 | 默认编译 |
 | --- | --- | --- | --- |
-| OpenClash 0.48.002 | 代理，自带 Meta 内核 1.19.35 | `openclash` | 否 |
+| OpenClash 0.48.002 | 代理，自带 Meta 内核 1.19.35，面板 zashboard v3.30.0、metacubexd v1.281.0 | `openclash` | 否 |
 | Tailscale | 异地组网 | `tailscale` | 否 |
 | ZeroTier | 异地组网 | `zerotier` | 否 |
 | WireGuard | VPN | `wireguard` | 否 |
@@ -198,7 +199,7 @@ python3 scripts/verify.py                                  # 校验固件并整�
 
 **添加机型**：ImmortalWrt 已经支持的 MediaTek Filogic 机型，在 `boards.json` 里添一项，仿照 `build-tr3000.yml` 加一个工作流并登记到 `tests/test_features.py`，再运行 `python3 scripts/select_features.py`；默认名称在 `files/etc/board.d/99-tr3600-names`，首页的温度和网口名称要按硬件核对。
 
-**升级基座**：修改 `sources.json` 里的提交和 `revision`，再运行 `prepare.py`；补丁冲突或配置丢失时它会直接报错。
+**升级基座**：修改 `sources.json` 里的提交和 `revision`，再运行 `prepare.py`；补丁冲突或配置丢失时它会直接报错。OpenClash 的两个面板在 `sources.json` 的 `dashboards` 里，换版本时连同下载地址和 SHA256 一起改；校验值不符或发布包缺文件时 `prepare.py` 会停下。
 
 **提交前检查**：运行 `python3 scripts/audit_source.py`，它会拦下误写进源码的令牌、邮箱、订阅链接和个人路径。
 

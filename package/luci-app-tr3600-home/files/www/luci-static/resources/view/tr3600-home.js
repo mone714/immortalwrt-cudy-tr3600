@@ -875,6 +875,15 @@ function share(label, value) {
 	return `<span><em>${label}</em>${percent == null ? '—' : `${percent}%`}<i style="--p:${percent ?? 0}%"></i></span>`;
 }
 
+// Addresses of the line, global ones first. Without any, the delegated prefixes.
+function ipv6Lines(exit) {
+	const global = address => /^[23]/i.test(address);
+	const addresses = [...new Set(exit?.ipv6 ?? [])].sort((a, b) => global(b) - global(a));
+	if (addresses.length)
+		return { lines: addresses, prefix: false };
+	return { lines: [...new Set(exit?.ipv6_prefix ?? [])], prefix: true };
+}
+
 function updateCards() {
 	const { system, exit } = status, active = activeLine(), heat = system.temperatures;
 	const show = (key, shown) => root.querySelectorAll(`[data-r="${key}"]`).forEach(element => element.hidden = !shown);
@@ -883,8 +892,13 @@ function updateCards() {
 	text(ui.exit, exitName(active) + (active == 'usb' && modem() ? `（${modem()}）` : ''));
 	ui.exit.className = `pill ${active == 'off' ? 'bad' : active == 'usb' && status.wan.configured ? 'amb' : 'ok'}`;
 	text(ui.ipv4, exit?.address ?? '未获取');
-	text(ui.ipv6, exit?.ipv6.length ? '已获取' : exit?.ipv6_prefix.length ? '已获取前缀' : '未获取');
-	ui.ipv6.title = [...(exit?.ipv6 ?? []), ...(exit?.ipv6_prefix ?? [])].join('\n');
+	const v6 = ipv6Lines(exit), v6key = v6.prefix + v6.lines.join();
+	// Left alone while unchanged, so that an address can be selected.
+	if (ui.ipv6._value !== v6key) {
+		ui.ipv6._value = v6key;
+		ui.ipv6.replaceChildren(...(v6.lines.length ? v6.lines : ['未获取']).map(line => Object.assign(document.createElement('span'), { className: 'v6', textContent: line })),
+			...(v6.prefix && v6.lines.length ? [Object.assign(document.createElement('small'), { textContent: 'WAN 口只获取到前缀' })] : []));
+	}
 	const servers = exit?.dns ?? [], joined = servers.join();
 	// Left alone while unchanged, so that an address can be selected.
 	if (ui.dns._value !== joined) {

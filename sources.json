@@ -11,6 +11,18 @@
     "telephony": {"url": "https://github.com/openwrt/telephony.git", "commit": "06feffc2c154993f555b43756ef7db6dd7e58225"},
     "video": {"url": "https://github.com/openwrt/video.git", "commit": "55ed35b106afe87ce287fc5362509460d395a80f"}
   },
+  "dashboards": {
+    "zashboard": {
+      "version": "v3.30.0",
+      "url": "https://github.com/Zephyruso/zashboard/releases/download/v3.30.0/dist-cdn-fonts.zip",
+      "sha256": "eb701f407523740cd725d5e4e737af7965d4d812eb23fc34d065e0cd06b7366e"
+    },
+    "metacubexd": {
+      "version": "v1.281.0",
+      "url": "https://github.com/MetaCubeX/metacubexd/releases/download/v1.281.0/compressed-dist.tgz",
+      "sha256": "b22527e561fb043ab8472cbca3397ae1b075a3d60513139b878cc0984c9d31e1"
+    }
+  },
   "extra_feeds": {
     "istore": {
       "url": "https://github.com/linkease/istore.git", "commit": "a97ace34f2da358a015b094d326bba2697697f2e",
