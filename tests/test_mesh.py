@@ -1890,6 +1890,16 @@ esac""")
         report = self.report()
         self.assertEqual((report['backhaul'], report['signal'], report['rx_rate'], report['clients']), ('wired', None, None, 0))
 
+    def test_clock_follows_the_main_router_but_never_back(self):
+        self.tool('date', 'case "$1" in +%s) echo 1765794000 ;; esac')
+        for told, wanted in (('1766414400', ['date', '-s', '@1766414400']), ('1765794006', ['date', '-s', '@1765794006']), ('1765794005', None),
+                             ('1765000000', None), ('99999999999', None), ('1;reboot', None), ('', None)):
+            with self.subTest(told=told):
+                self.write('calls', '')
+                result = self.run_mesh('report', *([told] if told else []))
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual(self.calls('date', '-s'), [wanted] if wanted else [])
+
     def test_leave_resets(self):
         for state, expected in (('satellite', [['firstboot', '-y'], ['reboot']]), ('joining', [['firstboot', '-y'], ['reboot']]), ('standalone', []), ('fresh', [])):
             self.write('calls', '')
@@ -2504,7 +2514,7 @@ class Manage(MainRouter):
         [ ! -e "$place/hook" ] || . "$place/hook"
         [ -e "$place/report" ] || { echo 'dbclient: no route' >&2; exit 1; }
         case "$*" in
-            *' report') sed "s/@/$(cat "$place/applied")/" "$place/report" ;;
+            *' report '[0-9]*) sed "s/@/$(cat "$place/applied")/" "$place/report" ;;
             *' apply') cat > "$place/sent"
                 [ ! -e "$place/busy" ] || { echo 'tr3600-mesh: other settings are being applied' >&2; exit 1; }
                 hash=$(md5sum < "$place/sent" | cut -c 1-32)
@@ -2538,7 +2548,10 @@ class Manage(MainRouter):
         return self.asked()
 
     def asked(self, ip=MainRouter.IP):
-        return [call[-1].split()[-1] for call in self.calls('dbclient') if f'root@{ip}' in call]
+        words = [call[-1].split() for call in self.calls('dbclient') if f'root@{ip}' in call]
+        # With each question for a report it is told the time.
+        self.assertTrue(all(abs(int(word[2]) - time.time()) < 60 for word in words if word[1:2] == ['report']), words)
+        return [word[1] if word[1:2] == ['report'] else word[-1] for word in words]
 
     def in_step(self):
         self.assertEqual(self.round(), ['report', 'apply'])

@@ -6,7 +6,7 @@ usage() {
 	cat >&2 <<-END
 		usage: tr3600-mesh <command>
 		main router:   scan, add <bssid>, progress, status, sync [id], reboot <id>, remove <id>, forget <id>, restore160
-		satellite:     apply (settings on stdin), proof <nonce>, report, leave
+		satellite:     apply (settings on stdin), proof <nonce>, report [time], leave
 		service:       daemon, radar, pair <bssid>, advertise on|off
 	END
 	exit 2
@@ -48,7 +48,7 @@ case "$command" in
 	restore160) dfs_restore ;;
 	apply) satellite_apply ;;
 	proof) satellite_proof "$@" ;;
-	report) satellite_report ;;
+	report) satellite_report "$@" ;;
 	leave) satellite_leave ;;
 	radar) dfs_watch ;;
 	*) usage ;;

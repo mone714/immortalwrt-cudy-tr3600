@@ -631,7 +631,7 @@ main_silent() {
 	fresh_note "$1.json" "${line%%,*},\"online\":false,${line#*,*,}"
 }
 
-# main_visit <id>: get the report of a satellite, and send it the settings if it has others.
+# main_visit <id>: tell a satellite the time, get its report, and send it the settings if it has others.
 main_visit() {
 	main_known "$1" && mesh_run_dir || return 1
 	( main_lock 8 || { main_fail "$1: 正在与这台子路由通信，请稍后再试"; exit 1; }
@@ -640,7 +640,7 @@ main_visit() {
 
 main_visit_steps() {
 	local ip report applied payload wanted answer main_limit=15
-	if ! ip=$(main_address "$1") || ! report=$(main_ssh "$1" '/usr/libexec/tr3600-mesh report' </dev/null 2>/dev/null | main_report); then
+	if ! ip=$(main_address "$1") || ! report=$(main_ssh "$1" "/usr/libexec/tr3600-mesh report $(date +%s)" </dev/null 2>/dev/null | main_report); then
 		main_silent "$1"
 		main_fail "$1: 子路由没有响应"
 		return 1

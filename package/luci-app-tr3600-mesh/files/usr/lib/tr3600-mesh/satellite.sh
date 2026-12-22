@@ -484,11 +484,21 @@ satellite_number() {
 # Every address this router may use in the LAN, so that the main router shows them as one device.
 satellite_macs() { cat /sys/class/net/*/address 2>/dev/null | sort -u | grep -v '^00:00:00:00:00:00$' | head -n 16 | tr '\n' ',' | sed 's/,$//'; }
 
+# satellite_clock <seconds since 1970>: set the clock by the main router. Time servers may
+# not answer from here, as with a proxy on the main router that hands out fake addresses.
+# A router that does not know the time since its start is behind, so never go back.
+satellite_clock() {
+	case "$1" in ''|*[!0-9]*) return 0 ;; esac
+	[ "${#1}" -eq 10 ] && [ $(($1 - $(date +%s))) -gt 5 ] || return 0
+	date -s "@$1" >/dev/null 2>&1 || :
+}
+
 # What the main router shows about this one, as JSON. "applied" is empty while
 # saved settings are not in effect yet.
 satellite_report() {
 	local section ifname last= clients=0 count band backhaul=wired link= applied
 	satellite_contact
+	satellite_clock "$1"
 	# In this order: the note is there before the hash is saved.
 	applied=$(mesh_saved link.applied)
 	! satellite_pending || applied=
