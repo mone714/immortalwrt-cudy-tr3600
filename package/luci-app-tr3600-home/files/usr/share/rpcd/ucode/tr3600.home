@@ -238,6 +238,25 @@ function device_names(uci) {
 	return { names, addresses };
 }
 
+// The satellites of a mesh, see luci-app-tr3600-mesh. Each has several MAC addresses
+// (ports, access points, backhaul) and uses more than one of them; it reports them all.
+function satellites(uci) {
+	const found = [];
+	uci.foreach('tr3600_mesh', 'satellite', item => {
+		const id = item['.name'], ip = text(`/etc/tr3600-mesh/${id}.ip`), macs = {};
+		let reported;
+		try {
+			reported = json(readfile(`/var/run/tr3600-mesh/${id}.json`)).macs;
+		}
+		catch (e) {}
+		for (let mac in [ item.mac, item.bssid, ...split(reported ?? '', ',') ])
+			if (match(uc(mac ?? ''), MAC))
+				macs[uc(mac)] = true;
+		push(found, { id: uc(item.mac ?? item.bssid ?? id), name: item.name, macs, ip: iptoarr(ip ?? '') ? ip : null, reported: !!reported });
+	});
+	return found;
+}
+
 function lan(uci, interfaces, wan) {
 	const networks = {}, members = {}, radios = {}, links = {}, stations = {}, fdb = {}, neighbours = {}, hosts = {}, routers = {};
 
@@ -256,7 +275,7 @@ function lan(uci, interfaces, wan) {
 		for (let name in bridge ? map(glob(`${NET}/${network}/brif/*`), path => basename(path)) : [ network ])
 			members[name] = true;
 
-	const read = now();
+	const read = now(), backhaul = uci.get('tr3600_mesh', 'main', 'backhaul_ssid'), backhauls = {}, mesh = satellites(uci);
 	for (let radio in nl80211(NL.NL80211_CMD_GET_INTERFACE, NL.NLM_F_DUMP))
 		if (radio.iftype == AP && members[radio.ifname]) {
 			const type = band(radio);
@@ -267,6 +286,8 @@ function lan(uci, interfaces, wan) {
 			links[type.id].width = max(links[type.id].width, type.width ?? 0);
 			for (let station in nl80211(NL.NL80211_CMD_GET_STATION, NL.NLM_F_DUMP, { dev: radio.ifname })) {
 				const info = station.sta_info, rate = info?.tx_bitrate;
+				if (backhaul && radio.ssid == backhaul)
+					backhauls[uc(station.mac)] = true;
 				stations[uc(station.mac)] = {
 					link: type.id, signal: info?.signal ?? info?.signal_avg,
 					rate: (rate?.bitrate32 ?? rate?.bitrate ?? 0) / 10 || null,
@@ -322,6 +343,14 @@ function lan(uci, interfaces, wan) {
 		const all = uniq([ ...leased, ...(neighbour?.ips ?? []) ]);
 		const v6 = filter(all, ip => index(ip, ':') >= 0), global = filter(v6, ip => !match(ip, /^fe80:/i));
 		const ips = [ ...filter(all, ip => index(ip, ':') < 0), ...(length(global) ? global : v6) ];
+		const satellite = filter(mesh, item => item.macs[mac])[0] ??
+			filter(mesh, item => !item.reported && item.ip && item.ip in ips)[0];
+		// The counters of a backhaul are those of all devices behind the satellite.
+		if (backhauls[mac]) {
+			if (satellite)
+				satellite.radio = { link: station.link, signal: station.signal, rate: station.rate };
+			continue;
+		}
 		let place = station;
 		if (!station) {
 			// Offloaded traffic does not refresh the bridge table, so remember
@@ -338,9 +367,28 @@ function lan(uci, interfaces, wan) {
 				...(sampled != null ? { down: total[0], up: total[1], t: sampled } : {})
 			};
 		}
+		if (satellite) {
+			satellite.alias ??= known.names[mac];
+			satellite.ips = uniq([ ...(satellite.ips ?? []), ...ips ]);
+			// One of its addresses has the traffic, the others have none.
+			if (!satellite.place || (place.down ?? 0) + (place.up ?? 0) > (satellite.place.down ?? 0) + (satellite.place.up ?? 0))
+				satellite.place = place;
+			continue;
+		}
 		const named = filter(ips, ip => known.addresses[full(ip)])[0];
 		push(devices, { mac, ips, name: known.names[mac] ?? filter(leases, lease => lease.mac == mac && lease.name != '*')[0]?.name ?? (named && known.addresses[full(named)]), ...place });
 	}
+	for (let item in mesh)
+		if (item.place || item.radio) {
+			const ips = item.ips ?? [], v4 = filter(ips, ip => index(ip, ':') < 0);
+			push(devices, {
+				mac: item.id, name: item.alias ?? item.name, satellite: true,
+				// Leases of its other MAC addresses may still be there.
+				ips: [ ...(item.ip ? [ item.ip ] : v4), ...filter(ips, ip => index(ip, ':') >= 0) ],
+				// With a cable the backhaul stays connected, but is not in use.
+				...(item.radio && (!item.place || item.place.link == item.radio.link) ? item.radio : {}), ...(item.place ?? {})
+			});
+		}
 	ports = placed;
 	return { links: values(links), devices, connections: kinds };
 }

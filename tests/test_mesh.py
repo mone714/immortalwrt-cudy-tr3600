@@ -1875,8 +1875,11 @@ class Satellite(MeshShell):
 "phy1-ap0 station") printf 'Station %s (on phy1-ap0)\\n' z ;;
 esac""")
         self.write('sys/class/net/phy1-sta0/brport/state', '3\n')
+        self.write('sys/class/net/lo/address', '00:00:00:00:00:00\n')
+        addresses = {path.read_text().strip() for path in (self.root / 'sys/class/net').glob('*/address')} - {'00:00:00:00:00:00'}
+        self.assertGreater(len(addresses), 1)
         self.assertEqual(self.report(), {'id': self.OWN.replace(':', ''), 'model': 'tr3000', 'hostname': 'a"b\\c', 'applied': 'f' * 32, 'backhaul': 'wireless',
-                                         'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3})
+                                         'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3, 'macs': ','.join(sorted(addresses))})
 
     def test_report_says_wired_when_backhaul_port_is_blocked(self):
         for state, expected in (('4', 'wired'), ('3', 'wireless')):
@@ -2493,7 +2496,7 @@ class Manage(MainRouter):
     FORMED = {**MainRouter.FORMED, 'wireless.mesh_bh': 'wifi-iface', 'wireless.mesh_bh.device': 'radio1'}
     OTHER = {f'tr3600_mesh.{SECOND}': 'satellite', f'tr3600_mesh.{SECOND}.name': 'cudy-tr3600-0abd', f'tr3600_mesh.{SECOND}.model': 'tr3600',
              f'tr3600_mesh.{SECOND}.hostkey': 'ssh-ed25519 AAAAhost'}
-    REPORT = {'id': MainRouter.ID, 'model': 'tr3000', 'hostname': MainRouter.NAME, 'applied': '@', 'backhaul': 'wireless', 'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3}
+    REPORT = {'id': MainRouter.ID, 'model': 'tr3000', 'hostname': MainRouter.NAME, 'applied': '@', 'backhaul': 'wireless', 'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3, 'macs': ','.join(':'.join(['02', '00', '00', '00', '00', n]) for n in ('0a', '0b'))}
     DEFAULT_DFS = {'downgraded': False, 'home': '', 'auto': False}
     # Each address has a folder with what is there: its report, in which @ stands for the hash of its settings.
     ANSWERS = r"""
@@ -2738,12 +2741,12 @@ class Manage(MainRouter):
         self.assertEqual(list((self.root / 'var/run/tr3600-mesh').glob(f'{self.ID}.*')), [])
 
     def test_reports_are_not_trusted(self):
-        self.satellite(hostname='a","online":true,"x":"', signal='-48"', rx_rate='1e9', tx_rate='007', clients={'a': 1}, model='<b>')
+        self.satellite(macs=self.REPORT['macs'] + ',"', hostname='a","online":true,"x":"', signal='-48"', rx_rate='1e9', tx_rate='007', clients={'a': 1}, model='<b>')
         self.round()
         shown = self.shown()
-        self.assertEqual({key: shown[key] for key in ('hostname', 'signal', 'rx_rate', 'tx_rate', 'clients', 'model')},
-                         {'hostname': '', 'signal': None, 'rx_rate': None, 'tx_rate': None, 'clients': None, 'model': ''})
-        self.assertEqual((shown['online'], len(shown)), (True, 13))
+        self.assertEqual({key: shown[key] for key in ('hostname', 'signal', 'rx_rate', 'tx_rate', 'clients', 'model', 'macs')},
+                         {'hostname': '', 'signal': None, 'rx_rate': None, 'tx_rate': None, 'clients': None, 'model': '', 'macs': ''})
+        self.assertEqual((shown['online'], len(shown)), (True, 14))
         self.assertEqual(self.main('main_report', stdin=json.dumps({**self.REPORT, 'applied': ''})).returncode, 0)
         for text in ('', 'x', '{}', '[]', json.dumps({**self.REPORT, 'backhaul': 'x'}), json.dumps({**self.REPORT, 'applied': 'F' * 32}), json.dumps(self.REPORT) + ' ' * 3000):
             with self.subTest(text=text[:60]):

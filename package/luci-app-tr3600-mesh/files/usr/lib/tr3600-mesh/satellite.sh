@@ -481,6 +481,9 @@ satellite_number() {
 	echo "${number:-null}"
 }
 
+# Every address this router may use in the LAN, so that the main router shows them as one device.
+satellite_macs() { cat /sys/class/net/*/address 2>/dev/null | sort -u | grep -v '^00:00:00:00:00:00$' | head -n 16 | tr '\n' ',' | sed 's/,$//'; }
+
 # What the main router shows about this one, as JSON. "applied" is empty while
 # saved settings are not in effect yet.
 satellite_report() {
@@ -502,10 +505,10 @@ satellite_report() {
 		# got here, so if not over this port, then over a cable.
 		[ "$(cat "/sys/class/net/$ifname/brport/state" 2>/dev/null)" != 3 ] || backhaul=wireless
 	fi
-	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s}\n' \
+	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s,"macs":"%s"}\n' \
 		"$(uci -q get tr3600_mesh.node.bssid | tr -d ':')" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$applied" "$backhaul" \
 		"$(printf '%s\n' "$link" | satellite_number signal)" "$(printf '%s\n' "$link" | satellite_number 'rx bitrate')" \
-		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients"
+		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients" "$(satellite_macs)"
 }
 
 # Back to a fresh router. Never for one that is not in a mesh: it would lose the settings of its owner.

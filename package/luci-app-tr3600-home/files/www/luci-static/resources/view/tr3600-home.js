@@ -249,7 +249,7 @@ function arrange(id, devices) {
 function row(device) {
 	const item = document.createElement('div'), name = document.createElement('span'), detail = document.createElement('small');
 	const label = device.name || device.ips[0] || device.mac, wireless = !!BANDS[device.link];
-	const kind = KINDS.find(([, pattern]) => pattern.test(device.name ?? ''))?.[0] ?? (wireless ? 'wifi' : 'cable');
+	const kind = device.satellite ? 'wifi' : KINDS.find(([, pattern]) => pattern.test(device.name ?? ''))?.[0] ?? (wireless ? 'wifi' : 'cable');
 	item.className = 'dv';
 	item.innerHTML = icon(kind);
 	name.className = 'n';
@@ -267,9 +267,8 @@ function row(device) {
 
 function fillRow(item, device) {
 	const label = device.name || device.ips[0] || device.mac;
-	// A wired device has no speed of its own to show.
-	text(item.querySelector('.detail'), device.rate ? `${Math.round(device.rate)} Mbps` : label == device.ips[0] ? device.mac : device.ips[0] ?? device.mac);
-	const title = [device.name, ...device.ips, device.mac, device.signal && `信号 ${device.signal} dBm`].filter(Boolean).join('\n');
+	text(item.querySelector('.detail'), label == device.ips[0] ? device.mac : device.ips[0] ?? device.mac);
+	const title = [device.name, ...device.ips, device.mac, device.signal && `信号 ${device.signal} dBm`, device.rate && `连接速率 ${Math.round(device.rate)} Mbps`].filter(Boolean).join('\n');
 	if (item.title !== title)
 		item.title = title;
 	html(item.querySelector('.down'), bps(device.rate_now?.down));

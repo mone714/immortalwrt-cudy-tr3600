@@ -455,6 +455,42 @@ user:
                    json.dumps({'version': 3, 'records': {'mac:' + PC.lower(): {'alias': '书房电脑'}, 'mac:' + NAS.lower(): {}}}))
         self.assertEqual([names()[PC], names()[NAS]], ['书房电脑', 'ethers-nas'])
 
+    def mesh(self, reported=True):
+        """A satellite that uses NAS and GONE in the LAN and PHONE for its backhaul."""
+        self.wireless()
+        self.state['radios'][1]['ssid'] = 'TR-MESH-1'
+        self.state['fdb'] = [bridged(mac, 'phy0.1-ap0.sta1') for mac in (NAS, GONE, PC)]
+        self.write('sys/class/net/br-lan/brif/phy0.1-ap0.sta1/state', '3')
+        self.write('sys/class/net/phy0.1-ap0.sta1/phy80211/name', 'phy0')
+        self.state['neighbours'] = [neighbour('192.168.10.20', NAS), neighbour('fd00::20', GONE), neighbour('192.168.10.10', PC)]
+        self.state['uci']['tr3600_mesh'] = {
+            'main': {'.type': 'main', 'backhaul_ssid': 'TR-MESH-1'},
+            'sat': {'.type': 'satellite', '.name': 'sat', 'name': 'cudy-tr3000-0abc', 'mac': NAS.lower()}}
+        self.write('etc/tr3600-mesh/sat.ip', '192.168.10.20\n')
+        if reported:
+            self.write('var/run/tr3600-mesh/sat.json', json.dumps({'macs': ','.join([NAS, PHONE, GONE]).lower()}))
+
+    def test_a_satellite_is_one_device_with_its_name(self):
+        self.mesh()
+        satellite, other = sorted(self.run_steps()[0]['devices'], key=lambda device: device['mac'], reverse=True)
+        self.assertEqual({key: satellite[key] for key in ('mac', 'name', 'satellite', 'ips', 'link', 'signal', 'rate')},
+                         {'mac': NAS, 'name': 'cudy-tr3000-0abc', 'satellite': True, 'ips': ['192.168.10.20', 'fd00::20'], 'link': '5g', 'signal': -48, 'rate': 2882})
+        # Not the traffic of everything behind it
+        self.assertNotEqual(satellite.get('down'), 900)
+        self.assertEqual((other['mac'], other['name'], other['ips'], 'satellite' in other), (PC, None, ['192.168.10.10'], False))
+
+    def test_a_satellite_on_a_cable_is_a_wired_device(self):
+        self.mesh()
+        self.state['fdb'] = [bridged(mac, 'eth1') for mac in (NAS, GONE)]
+        satellite = [device for device in self.run_steps()[0]['devices'] if device.get('satellite')]
+        self.assertEqual([(device['link'], 'signal' in device, 'rate' in device) for device in satellite], [('eth1', False, False)])
+
+    def test_a_satellite_that_does_not_report_its_addresses(self):
+        self.mesh(reported=False)
+        self.state['uci']['tr3600_mesh']['sat']['mac'] = PC.replace('0A', 'FF').lower()
+        satellite = [device for device in self.run_steps()[0]['devices'] if device.get('satellite')]
+        self.assertEqual([(device['name'], device['ips']) for device in satellite], [('cudy-tr3000-0abc', ['192.168.10.20'])])
+
     def test_many_devices(self):
         macs = [':'.join(['02', '00', '00', '00', '01', f'{n:02X}']) for n in range(60)]
         self.state['neighbours'] = [neighbour(f'192.168.10.{100 + n}', mac) for n, mac in enumerate(macs)]
@@ -845,6 +881,17 @@ class Page(unittest.TestCase):
             console.log(JSON.stringify({json.dumps(models)}.map(model => {{ const system = {{ model }}; shown = []; {lines}; return shown; }})));"""
         result = subprocess.run(['node', '-e', code], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), [['Cudy TR3600', 'TR3600'], ['Cudy TR3000 256MB', 'TR3000'], ['路由器', '路由器']])
+
+    def test_each_device_shows_its_address(self):
+        page = (FILES / 'www/luci-static/resources/view/tr3600-home.js').read_text(encoding='utf-8')
+        source = page[page.index('function fillRow('):page.index('function updateGroup(')]
+        devices = [{'name': 'phone', 'ips': ['192.168.10.30', 'fd00::30'], 'mac': PHONE, 'rate': 2882.4, 'signal': -48},
+                   {'name': 'pc', 'ips': ['192.168.10.10'], 'mac': PC}, {'name': None, 'ips': ['192.168.10.20'], 'mac': NAS, 'rate': 100}, {'name': 'new', 'ips': [], 'mac': GONE}]
+        code = f"""const text = (key, value) => {{ if (key == '.detail') shown = value; }}, html = () => 0, bps = () => 0; let shown; {source}
+            console.log(JSON.stringify({json.dumps(devices)}.map(device => {{ const item = {{ querySelector: key => key }}; fillRow(item, device); return [shown, item.title]; }})));"""
+        shown = json.loads(subprocess.run(['node', '-e', code], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([detail for detail, _ in shown], ['192.168.10.30', '192.168.10.10', NAS, GONE])
+        self.assertEqual(shown[0][1], f'phone\n192.168.10.30\nfd00::30\n{PHONE}\n信号 -48 dBm\n连接速率 2882 Mbps')
 
     def test_rare_samples_still_give_a_speed(self):
         # With a huge table the router reads it less often.
