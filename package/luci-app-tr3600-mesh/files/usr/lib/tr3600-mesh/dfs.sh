@@ -88,10 +88,25 @@ dfs_move() {
 # dfs_radio <interface>: "<status> <frequency> <operating class>" of the radio.
 dfs_radio() { echo $(ubus -t 5 call "hostapd.$1" get_status 2>/dev/null | jsonfilter -q -e '@.status' -e '@.freq' -e '@.op_class'); }
 
+# Does the radio also run a client, as for an uplink through Wi-Fi? Then the access points go
+# where that is, with a check for radar there, and another channel would cut it off. So all is
+# left to hostapd and the uplink.
+dfs_follows() {
+	local radio section
+	radio=$(mesh_radio 5g) || return 1
+	for section in $(mesh_sections wifi-iface); do
+		case "$(uci -q get "wireless.$section.mode")" in sta|mesh|adhoc) ;; *) continue ;; esac
+		case "$(uci -q get "wireless.$section.disabled")" in 1|true) continue ;; esac
+		case " $(uci -q get "wireless.$section.device") " in *" $radio "*) return 0 ;; esac
+	done
+	return 1
+}
+
 # Is the radio on a channel that dfs_on_radar chose? 1: no, it has started again or is about
-# to. 2: nobody can tell now.
+# to, or it follows a client. 2: nobody can tell now.
 dfs_lowered() {
 	local ifname status freq class
+	! dfs_follows || return 1
 	ifname=$(mesh_ifname mesh_bh) || return 2
 	read -r status freq class <<-END
 		$(dfs_radio "$ifname")
@@ -125,7 +140,7 @@ dfs_note() { mesh_run_dir && ( main_lock && dfs_save "$1" ) 9> "$MESH_RUN/pair.l
 # first look tells whether 5 GHz is silent now.
 dfs_on_radar() {
 	local ifname home full width channel status note=1 waited=0
-	mesh_has_satellites && home=$(dfs_configured) && full=$(dfs_width "${home#* }") || return 0
+	mesh_has_satellites && ! dfs_follows && home=$(dfs_configured) && full=$(dfs_width "${home#* }") || return 0
 	while :; do
 		status=
 		! ifname=$(mesh_ifname mesh_bh) || status=$(dfs_radio "$ifname")
@@ -177,12 +192,12 @@ dfs_applied() {
 	echo "$channel ${htmode:-NOHT}"
 }
 
-# dfs_missed <interface>: was there a radar that nobody has told of? hostapd only leaves a
-# fixed channel by itself for that. So this is a silent radio outside of the block in the
+# dfs_missed <interface>: was there a radar that nobody has told of? Without a client to follow
+# (see dfs_needed), hostapd only leaves a fixed channel by itself for that. So this is a silent radio outside of the block in the
 # settings. A check for radar inside of it is the usual one of each start.
 dfs_missed() {
-	local home first last status freq class again=1
-	home=$(dfs_configured) && dfs_block "${home% *}" "$(dfs_width "${home#* }")" || return 1
+	local home width first last status freq class again=1
+	home=$(dfs_configured) && width=$(dfs_width "${home#* }") && dfs_block "${home% *}" "$width" || return 1
 	while :; do
 		read -r status freq class <<-END
 			$(dfs_radio "$1")
@@ -276,6 +291,19 @@ dfs_restore() {
 	) 9> "$MESH_RUN/pair.lock"
 }
 
+# dfs_listed <channel>: may hostapd choose it by itself? The option has three names.
+dfs_listed() {
+	local radio list range
+	radio=$(mesh_radio 5g) || return 1
+	list=$(uci -q get "wireless.$radio.channels" || uci -q get "wireless.$radio.channel_list" || uci -q get "wireless.$radio.chanlist")
+	[ -n "$list" ] || return 0
+	for range in $(echo "$list" | tr , ' '); do
+		case "$range" in *[!0-9-]*|-*|*-|*-*-*) continue ;; esac
+		[ "$1" -lt "${range%-*}" ] || [ "$1" -gt "${range#*-}" ] || return 0
+	done
+	return 1
+}
+
 # For the end of the mesh: the radio, if it has to start again to get back to what the
 # settings ask for. Not if hostapd would then find no channel of that width without a recent radar
 # and be silent for up to half an hour.
@@ -284,15 +312,17 @@ dfs_leftover() {
 	home=$(dfs_home) && [ "$(dfs_configured)" = "$home" ] && dfs_lowered || return 0
 	ifname=$(mesh_ifname mesh_bh) && width=$(dfs_width "${home#* }") || return 0
 	for channel in "${home% *}" 36 100 149; do
+		[ "$channel" = "${home% *}" ] || dfs_listed "$channel" || continue
 		case "$(dfs_state "$ifname" "$channel" "$width")" in free|available|usable) mesh_radio 5g; return ;; esac
 	done
 	echo '5G 因雷达暂时降为 80 MHz，请在 30 分钟后重启路由器以恢复' >&2
 }
 
-# dfs_needed <interface>: do the settings use channels where a radar matters? 1: no. 2: nobody
-# can tell yet.
+# dfs_needed <interface>: is there anything to do here after a radar? 1: no, the settings use
+# no channel where it matters, or the radio follows a client. 2: nobody can tell yet.
 dfs_needed() {
 	local home width channels first last
+	! dfs_follows || return 1
 	channels=$(dfs_channels "$1")
 	[ -n "$channels" ] && home=$(dfs_configured) || return 2
 	case "$channels" in *'Radar detection'*) ;; *) return 1 ;; esac

@@ -2748,6 +2748,27 @@ exec "$MESH_ROOT/bin/python/ubus" "$@"
         self.replace({key: value for key, value in self.SETTINGS.items() if self.ID not in key})
         self.assertEqual((self.radar(), self.log), (([], None), ''))
 
+    UPLINK = {'wireless.uplink': 'wifi-iface', 'wireless.uplink.device': 'radio1', 'wireless.uplink.mode': 'sta'}
+
+    def test_a_radio_that_follows_its_client_is_left_alone(self):
+        for name, changes, follows in (('sta', {}, True), ('mesh', {'wireless.uplink.mode': 'mesh'}, True), ('adhoc', {'wireless.uplink.mode': 'adhoc'}, True),
+                                       ('both radios', {'wireless.uplink.device': ['radio0', 'radio1']}, True), ('enabled', {'wireless.uplink.disabled': '0'}, True),
+                                       ('disabled', {'wireless.uplink.disabled': '1'}, False), ('2.4 GHz', {'wireless.uplink.device': 'radio0'}, False)):
+            with self.subTest(name=name):
+                self.replace({**self.SETTINGS, **self.UPLINK, **changes})
+                self.radio('DFS')
+                self.next('ENABLED', 5180, 128)
+                self.assertEqual((self.radar(), self.log), (([], None) if follows else ([self.TO_36], '100 HE160'), ''))
+                (self.root / 'next').unlink(missing_ok=True)
+
+    def test_a_radio_that_follows_its_client_is_not_lowered(self):
+        self.available()
+        self.lowered(**self.UPLINK)
+        self.assertFalse(self.dfs_status()['downgraded'])
+        self.assertEqual(self.dfs('dfs_leftover').stdout, '')
+        self.assertEqual(self.dfs('dfs_check').returncode, 0)
+        self.assertEqual((self.switches(), self.home()), ([], None))
+
     def test_other_settings_during_a_radar_win(self):
         self.radio('DISABLED')
         silent = (self.root / 'ubus.json').read_text().replace('DISABLED', 'DFS')
@@ -2898,6 +2919,16 @@ exec "$MESH_ROOT/bin/python/ubus" "$@"
                 self.assertEqual((result.returncode, '30 分钟' in result.stderr), (0, name == 'no channel'))
                 self.assertEqual(self.calls('wifi'), [['wifi', 'reload']] + ([['wifi', 'up', 'radio1']] if up else []))
                 self.assertEqual((self.home(), self.lowered_file().exists()), (None, False))
+
+    def test_the_end_of_the_mesh_respects_the_channel_list(self):
+        # Without a list, hostapd could go to 36 while 100 is unavailable.
+        self.channels(c100='unavailable')
+        for option, value, up in (('channels', None, True), ('channels', ['100-128'], False), ('channels', ['36-64', '100'], True), ('chanlist', '100,36', True),
+                                  ('channel_list', '100 104', False), ('channels', ['52-64', 'x'], False)):
+            with self.subTest(option=option, value=value):
+                self.lowered(**({f'wireless.radio1.{option}': value} if value else {}))
+                result = self.dfs('dfs_leftover')
+                self.assertEqual((result.stdout, '30 分钟' in result.stderr), ('radio1\n' if up else '', not up))
 
     def test_an_obsolete_home_is_forgotten(self):
         self.available()
@@ -3051,6 +3082,22 @@ exec "$MESH_ROOT/bin/python/ubus" "$@"
                 self.radio('DFS', freq)
                 self.watch()
                 self.assertEqual((self.switches(), self.home()), ([], None))
+        with self.subTest(name='uplink'):
+            self.replace({**self.SETTINGS, **self.UPLINK})
+            self.interface(self.BACKHAUL)
+            self.radio('DFS', 5260)
+            self.write('events', self.EVENT)
+            self.watch()
+            self.assertEqual((self.switches(), self.home()), ([], None))
+
+    def test_watch_survives_an_unknown_width(self):
+        self.write('ends', '')
+        self.replace({**self.SETTINGS, 'wireless.radio1.htmode': 'EHT320'})
+        self.radio('DFS', 5260)
+        os.environ['MESH_LOOP_ONCE'] = '1'
+        self.addCleanup(os.environ.pop, 'MESH_LOOP_ONCE', None)
+        result = self.run_mesh('radar')
+        self.assertEqual((result.returncode, result.stderr, self.switches()), (0, '', []))
 
     def test_watch_that_is_stopped_leaves_nothing(self):
         env = {**os.environ, 'PATH': f"{self.root}/bin:{os.environ['PATH']}", 'MESH_ROOT': str(self.root)}
