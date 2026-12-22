@@ -38,8 +38,11 @@ mesh_model() {
 # sections without a name one that netifd uses too.
 mesh_sections() { uci -q -X show "${2:-wireless}" | sed -n "s/^${2:-wireless}\.\([A-Za-z0-9_]*\)=$1\$/\1/p"; }
 
+# The satellites of a main router, as they are on disk; see mesh_saved.
+mesh_satellites() { uci -q -X -c /usr/lib/tr3600-mesh show saved | sed -n 's/^saved\.\([A-Za-z0-9_]*\)=satellite$/\1/p'; }
+
 # A main router is a standalone one with satellites.
-mesh_has_satellites() { [ -n "$(mesh_sections satellite tr3600_mesh)" ]; }
+mesh_has_satellites() { [ -n "$(mesh_satellites)" ]; }
 
 # The wifi-device of a band, 2g or 5g.
 mesh_radio() {
@@ -69,3 +72,38 @@ mesh_fronthaul() {
 
 # The interface that runs a wifi-iface. Fails while there is none.
 mesh_ifname() { ubus call network.wireless status 2>/dev/null | jsonfilter -q -l 1 -e "@[*].interfaces[@.section=\"$1\"].ifname"; }
+
+# mesh_set <section> <option> <value>...: stage options; an empty value deletes one.
+mesh_set() {
+	local section=$1
+	shift
+	while [ $# -gt 0 ]; do
+		uci -q set "$section.$1=$2" || return 1
+		shift 2
+	done
+}
+
+# The section of the bridge of the LAN.
+mesh_bridge() {
+	local device section
+	device=$(uci -q get network.lan.device) || return 1
+	for section in $(mesh_sections device network); do
+		[ "$(uci -q get "network.$section.name")" = "$device" ] && [ "$(uci -q get "network.$section.type")" = bridge ] || continue
+		echo "$section"
+		return 0
+	done
+	return 1
+}
+
+# mesh_network <ssid> <encryption> <key> <hidden>: whether these can be the main Wi-Fi of a band.
+mesh_network() {
+	[ -n "$1" ] && [ "$(printf '%s' "$1" | wc -c)" -le 32 ] || return 1
+	case "$2" in *[!a-z0-9+-]*) return 1 ;; esac
+	case "$2" in
+		none|owe*) ;;
+		# With a server for the logins there is more to it than a key.
+		psk*|sae*) [ -n "$3" ] || return 1 ;;
+		*) return 1 ;;
+	esac
+	case "$4" in ''|0|1) ;; *) return 1 ;; esac
+}

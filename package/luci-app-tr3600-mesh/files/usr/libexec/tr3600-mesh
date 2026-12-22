@@ -7,7 +7,7 @@ usage() {
 		usage: tr3600-mesh <command>
 		main router:   scan, add <bssid>, progress, status, sync [id], reboot <id>, remove <id>, forget <id>, restore160
 		satellite:     apply (settings on stdin), report, leave
-		service:       daemon, radar, advertise on|off
+		service:       daemon, radar, pair <bssid>, advertise on|off
 	END
 	exit 2
 }
@@ -38,6 +38,7 @@ case "$command" in
 	advertise) mesh_advertise "$@" ;;
 	scan) main_scan ;;
 	add) main_add "$@" ;;
+	pair) main_pair "$@" ;;
 	progress) main_progress ;;
 	status) main_status ;;
 	sync) main_sync "$@" ;;

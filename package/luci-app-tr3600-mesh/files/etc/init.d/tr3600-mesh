@@ -17,6 +17,8 @@ start_service() {
 	case "$(mesh_state)" in
 		fresh|joining|satellite) mesh_instance daemon ;;
 		standalone)
+			. /usr/lib/tr3600-mesh/main.sh
+			main_recover
 			mesh_has_satellites || return 0
 			mesh_instance daemon
 			mesh_instance radar ;;

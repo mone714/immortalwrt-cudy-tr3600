@@ -167,6 +167,10 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 
 - **[源码]** 有 `setsid`、`flock`、`md5sum`、`sha256sum`、`awk`、`timeout`、`nc`、`brctl`、`jsonfilter`、`ucode`、`dropbearkey`、`ip`（完整版）；没有 `bridge`、`ethtool`、`wpa_cli`。
 - **[源码]** `uci commit` 只写文件。`reload_config` 用 md5 比较每个配置，对变化的发 `config.change`，触发 `procd_add_reload_trigger` 登记过的服务；异步，返回时尚未生效。
+- **[源码]** netifd 重载时也读取暂存（未 `uci commit`）的设置：`main.uc` 的 `uci_ctx()` 和 `config.c` 的 `config_init_package()` 都用默认的 `/tmp/.uci`。所以 `mesh_pair` 只暂存、不提交，断电即消失；用镜像里的 ucode 以同样的参数读取，确认能看到该段。LuCI 的提交用会话自己的目录（`rpcd uci.c` `rpc_uci_replace_savedir`），不会带上它；命令行的 `uci commit wireless` 会。
+- **[源码]** procd 在实例停止时向整个 cgroup（`/sys/fs/cgroup/services/<服务>/<实例>`）写 `cgroup.kill`（`instance.c` `instance_exit`），`setsid` 躲不开。不同名的服务互不影响，且不需要 init 脚本：`ubus call service set '{"name":…,"instances":{…}}'` 即启动。配对因此是单独的服务 `tr3600-mesh-pair`。
+- **[源码]** 没有名字的 uci 段，其 `cfg…` 名由内容的哈希得出（`list.c` `uci_fixup_section`），改了选项并提交后名字会变，不能长期记住。
+- BusyBox 的 `timeout` 在命令结束后还留一个监视进程约 1 秒，并继承文件描述符（包括 `flock` 的锁）；在镜像的根文件系统里实测。
 - **[源码]** 本仓库有 `98-tr3600-feeds` 和 `99-tr3600`，后者写入 `system.@imm_init[0].tr3600_doh=1`。`95-tr3600-mesh` 排在它们之前，判断成立。不能用“没有 `imm_init` 节”判断，因为 11、30、90 号脚本可能已经创建它。
 - **补充条件**：从官方 ImmortalWrt 保留配置刷来、又没设密码时，也没有 `tr3600_doh`，会误判为全新。再要求 `system.@imm_init[0].lang` 不存在（它由 `99-default-settings` 写入）。
 - **[源码]** 子路由应停用（存在才处理）：`openclash`、`tr3600-failover`、`quickstart`、`startdhns`、`ddns`、`adguardhome`、`https-dns-proxy`、`tailscale`、`tailscale-settings`、`zerotier`、`odhcpd`。`startdhns` 会随网络变化再次启动 `quickstart`，必须一起停；接口 hotplug `21-startdhns` 只对 `wan` 和 `planb` 动作。

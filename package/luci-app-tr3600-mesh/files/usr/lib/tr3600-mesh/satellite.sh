@@ -12,32 +12,10 @@ satellite_fail() {
 	return 1
 }
 
-# satellite_set <section> <option> <value>...: stage options; an empty value deletes one.
-satellite_set() {
-	local section=$1
-	shift
-	while [ $# -gt 0 ]; do
-		uci -q set "$section.$1=$2" || return 1
-		shift 2
-	done
-}
-
 # Forget what is staged but not committed.
 satellite_revert() {
 	local config
 	for config in "$@"; do uci -q revert "$config"; done
-	return 1
-}
-
-# The section of the bridge of the LAN.
-satellite_bridge() {
-	local device section
-	device=$(uci -q get network.lan.device) || return 1
-	for section in $(mesh_sections device network); do
-		[ "$(uci -q get "network.$section.name")" = "$device" ] && [ "$(uci -q get "network.$section.type")" = bridge ] || continue
-		echo "$section"
-		return 0
-	done
 	return 1
 }
 
@@ -47,12 +25,12 @@ satellite_bridge() {
 # Wi-Fi last, so that mesh_bh_sta stands for the whole.
 satellite_convert() {
 	local radio bridge ports name device option bssid
-	radio=$(mesh_radio 5g) && bridge=$(satellite_bridge) || { satellite_fail 'there is no 5 GHz radio or no bridge'; return 1; }
+	radio=$(mesh_radio 5g) && bridge=$(mesh_bridge) || { satellite_fail 'there is no 5 GHz radio or no bridge'; return 1; }
 	if [ "$(mesh_state)" != joining ]; then
 		# Kept, as the interface may get another address next to that of the backhaul.
 		bssid=$(fresh_bssid) || { satellite_fail 'the 5 GHz Wi-Fi is not up'; return 1; }
 		uci -q get tr3600_mesh.node >/dev/null || uci -q set tr3600_mesh.node=node
-		satellite_set tr3600_mesh.node bssid "$bssid" joining_since "$(date +%s)" state joining && uci -q commit tr3600_mesh ||
+		mesh_set tr3600_mesh.node bssid "$bssid" joining_since "$(date +%s)" state joining && uci -q commit tr3600_mesh ||
 			{ satellite_revert tr3600_mesh; return 1; }
 	fi
 
@@ -76,26 +54,26 @@ satellite_convert() {
 	for option in ipaddr netmask gateway broadcast dns ip6assign ip6addr; do
 		uci -q delete "network.lan.$option"
 	done
-	satellite_set network.lan proto dhcp hostname "meshjoin-$1" && satellite_set "network.$bridge" stp 1 || return 1
+	mesh_set network.lan proto dhcp hostname "meshjoin-$1" && mesh_set "network.$bridge" stp 1 || return 1
 	uci -q get dhcp.lan >/dev/null || uci -q set dhcp.lan=dhcp || return 1
-	satellite_set dhcp.lan interface lan ignore 1 dhcpv6 disabled ra disabled &&
+	mesh_set dhcp.lan interface lan ignore 1 dhcpv6 disabled ra disabled &&
 		uci -q commit network && uci -q commit dhcp || return 1
 
 	uci -q set wireless.mesh_bh_sta=wifi-iface &&
-		satellite_set wireless.mesh_bh_sta device "$radio" mode sta network lan multi_ap 1 encryption wps &&
-		satellite_set "wireless.$radio" background_radar 1 || return 1
+		mesh_set wireless.mesh_bh_sta device "$radio" mode sta network lan multi_ap 1 encryption wps &&
+		mesh_set "wireless.$radio" background_radar 1 || return 1
 	# Without a password yet, these would open the LAN of the main router to anybody.
 	for name in $(mesh_sections wifi-iface); do
 		case "$name" in mesh_*) continue ;; esac
 		case "$(uci -q get "wireless.$name.mode")" in
-			''|ap) satellite_set "wireless.$name" disabled 1 || return 1 ;;
+			''|ap) mesh_set "wireless.$name" disabled 1 || return 1 ;;
 		esac
 	done
 	if [ "$2" != 00 ]; then
 		# The main router may use a channel that is only allowed in its country.
 		for name in 2g 5g; do
 			radio=$(mesh_radio "$name") || continue
-			satellite_set "wireless.$radio" country "$2" || return 1
+			mesh_set "wireless.$radio" country "$2" || return 1
 		done
 	fi
 	uci -q commit wireless
@@ -105,7 +83,7 @@ satellite_convert() {
 satellite_credentials() {
 	[ -n "$1" ] && [ -n "$2" ] || return 1
 	# The name last: for a daemon that starts after an interruption it stands for the whole.
-	satellite_set wireless.mesh_bh_sta key "$2" encryption psk2 wds 1 multi_ap 1 ssid "$1" && uci -q commit wireless ||
+	mesh_set wireless.mesh_bh_sta key "$2" encryption psk2 wds 1 multi_ap 1 ssid "$1" && uci -q commit wireless ||
 		{ satellite_revert wireless; return 1; }
 	wifi reload
 }
@@ -158,19 +136,6 @@ satellite_pair() {
 	trap - TERM INT HUP
 	rm -f "$events"
 	return $status
-}
-
-# satellite_network <ssid> <encryption> <key> <hidden>: whether these can be the main Wi-Fi of a band.
-satellite_network() {
-	[ -n "$1" ] && [ "$(printf '%s' "$1" | wc -c)" -le 32 ] || return 1
-	case "$2" in *[!a-z0-9+-]*) return 1 ;; esac
-	case "$2" in
-		none|owe*) ;;
-		# With a server for the logins there is more to it than a key.
-		psk*|sae*) [ -n "$3" ] || return 1 ;;
-		*) return 1 ;;
-	esac
-	case "$4" in ''|0|1) ;; *) return 1 ;; esac
 }
 
 # Settings are saved but not all in effect: "reload" until the daemon starts on
@@ -267,10 +232,10 @@ satellite_take() {
 	# Empty if the main router has no password either.
 	case "$root_hash" in *[!A-Za-z0-9./\$=,*!_-]*) satellite_fail 'root_hash is not valid'; return 1 ;; esac
 	case "$country" in 00|[A-Z][A-Z]) ;; *) satellite_fail 'country is not valid'; return 1 ;; esac
-	satellite_network "$backhaul_ssid" psk2 "$backhaul_key" 1 && [ "${#backhaul_key}" -ge 8 ] && [ "${#backhaul_key}" -le 64 ] ||
+	mesh_network "$backhaul_ssid" psk2 "$backhaul_key" 1 && [ "${#backhaul_key}" -ge 8 ] && [ "${#backhaul_key}" -le 64 ] ||
 		{ satellite_fail 'the backhaul is not valid'; return 1; }
-	satellite_network "$ssid2" "$encryption2" "$key2" "$hidden2" || { satellite_fail 'the Wi-Fi of 2.4 GHz is not valid'; return 1; }
-	satellite_network "$ssid5" "$encryption5" "$key5" "$hidden5" || { satellite_fail 'the Wi-Fi of 5 GHz is not valid'; return 1; }
+	mesh_network "$ssid2" "$encryption2" "$key2" "$hidden2" || { satellite_fail 'the Wi-Fi of 2.4 GHz is not valid'; return 1; }
+	mesh_network "$ssid5" "$encryption5" "$key5" "$hidden5" || { satellite_fail 'the Wi-Fi of 5 GHz is not valid'; return 1; }
 
 	hash=$(md5sum < "$payload") && hash=${hash%% *} && [ "${#hash}" -eq 32 ] || return 1
 	ip=${SSH_CLIENT%% *}
@@ -292,14 +257,14 @@ satellite_take() {
 		printf '%s\n' "$main_pubkey" > "$keys" && sed "s|^root:[^:]*:|root:$root_hash:|" /etc/shadow > "$shadow" ) || return 1
 
 	[ "$country" != 00 ] || country=
-	satellite_set 'usteer.@usteer[0]' network lan &&
-		satellite_set 'system.@system[0]' hostname "$hostname" &&
-		satellite_set network.lan hostname "$hostname" &&
-		satellite_set "wireless.$radio2" country "$country" &&
-		satellite_set "wireless.$radio5" country "$country" &&
-		satellite_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
-		satellite_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
-		satellite_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 ||
+	mesh_set 'usteer.@usteer[0]' network lan &&
+		mesh_set 'system.@system[0]' hostname "$hostname" &&
+		mesh_set network.lan hostname "$hostname" &&
+		mesh_set "wireless.$radio2" country "$country" &&
+		mesh_set "wireless.$radio5" country "$country" &&
+		mesh_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
+		mesh_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
+		mesh_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 ||
 		{ satellite_revert $changed; return 1; }
 	# The key before the password, as without either the main router could not come back.
 	mv "$keys" /etc/dropbear/authorized_keys && mv "$shadow" /etc/shadow || { satellite_revert $changed; return 1; }
@@ -313,8 +278,8 @@ satellite_take() {
 	# satellite in the making still resets itself, and the main router sends the settings
 	# again. The note before them, so that there is no moment in which they lack it.
 	: > "$MESH_RUN/reload" && uci -q set tr3600_mesh.link=link &&
-		satellite_set tr3600_mesh.link main_id "$main_id" main_name "$main_name" main_ip "$ip" applied "$hash" &&
-		satellite_set tr3600_mesh.node joining_since '' state satellite && uci -q commit tr3600_mesh ||
+		mesh_set tr3600_mesh.link main_id "$main_id" main_name "$main_name" main_ip "$ip" applied "$hash" &&
+		mesh_set tr3600_mesh.node joining_since '' state satellite && uci -q commit tr3600_mesh ||
 		{ satellite_revert tr3600_mesh; return 1; }
 	sync
 	echo "ok $hash"

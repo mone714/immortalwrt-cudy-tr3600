@@ -28,7 +28,7 @@ SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 # The places the scripts use on a router. Longer names that start with one of them count too.
 PLACES = re.compile(r'(?<![\w.])/(?:usr/lib(?:exec)?/tr3600-mesh|etc/(?:tr3600-mesh|shadow|dropbear|init\.d)|var/run/tr3600-mesh'
-                    r'|sys/class/net|proc/uptime|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
+                    r'|sys/class/net|proc/uptime|usr/share/libubox|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
 
 # Every fake first adds its name and arguments to the calls. One write per call keeps them apart.
 FAKE_SHELL = '''#!/bin/sh
@@ -87,8 +87,8 @@ until (token('\}')) {
 }
 # The link to the file of tr3600_mesh, under a name that has no staged changes.
 if (defined $folder) {
-	die "unexpected folder $folder\n" if $folder ne "$root/usr/lib/tr3600-mesh" or $ARGV[0] ne 'get';
-	$ARGV[1] =~ s/^saved\./tr3600_mesh./ or die "unexpected $ARGV[1]\n";
+	die "unexpected folder $folder\n" if $folder ne "$root/usr/lib/tr3600-mesh" or $ARGV[0] !~ /^(?:get|show)$/;
+	$ARGV[1] =~ s/^saved(?=\.|$)/tr3600_mesh/ or die "unexpected $ARGV[1]\n";
 	$store{now} = $store{saved};
 }
 my $data = $store{now};
@@ -115,7 +115,7 @@ sub shown {
 
 my $command = shift @ARGV;
 # A test may want the script to be killed right before one of its changes.
-if (-e "$root/kill-at" and $command !~ /^(?:get|show)$/) {
+if (-e "$root/kill-at" and $command !~ /^(?:get|show|changes)$/) {
 	load('kill-at');
 	my $left = $text - 1;
 	open(my $output, '>', "$root/kill-at") or die;
@@ -124,7 +124,7 @@ if (-e "$root/kill-at" and $command !~ /^(?:get|show)$/) {
 	if (!$left) { load('main'); kill 'KILL', $text + 0; exit 1 }
 }
 # Or it wants to know what each change would have found.
-if (-d "$root/moments" and $command !~ /^(?:get|show)$/) {
+if (-d "$root/moments" and $command !~ /^(?:get|show|changes)$/) {
 	my @moments = glob("$root/moments/*");
 	open(my $output, '>', sprintf('%s/moments/%03d', $root, scalar @moments)) or die;
 	load('uci.json');
@@ -141,7 +141,16 @@ if ($command eq 'get') {
 	my @found = below($data, $key) or fail('Entry not found');
 	for (@found) {
 		my $entry = $values->{$_};
-		print shown($_), '=', (tr/.// == 1 ? $entry : join ' ', map { quoted($_) } ref $entry ? @$entry : $entry), "\n";
+		my $label = shown($_);
+		$label =~ s/^[^.]*/saved/ if defined $folder;
+		print $label, '=', (tr/.// == 1 ? $entry : join ' ', map { quoted($_) } ref $entry ? @$entry : $entry), "\n";
+	}
+} elsif ($command eq 'changes') {
+	my ($old, $new) = map { $store{$_}[1] } qw(saved now);
+	my %all = map { $_ => 1 } grep { index($_, "$name.") == 0 } keys %$old, keys %$new;
+	for (sort keys %all) {
+		if (!exists $new->{$_}) { print "-$_\n" }
+		elsif (!exists $old->{$_} or json($old->{$_}) ne json($new->{$_})) { print "$_=", json($new->{$_}), "\n" }
 	}
 } elsif ($command eq 'set' or $command eq 'add_list') {
 	fail('Invalid argument') if !$equals or $key =~ /^([^.]*\.[^.]*)\./ and !exists $values->{$1};
@@ -162,13 +171,13 @@ if ($command eq 'get') {
 		fail('I/O error') if $text eq '' or $text eq $name;
 	}
 	my ($from, $to) = $command eq 'commit' ? ('now', 'saved') : ('saved', 'now');
-	my $mine = sub { $name eq '' or index($_, "$name.") == 0 };
+	my $mine = sub { $name eq '' or $_ eq $name or index($_, "$name.") == 0 };
 	drop($store{$to}, grep { $mine->() } @{$store{$to}[0]});
 	put($store{$to}, $_, $store{$from}[1]{$_}) for grep { $mine->() } @{$store{$from}[0]};
 } else {
 	die "the fake uci has no $command\n";
 }
-unless ($command eq 'get' or $command eq 'show') {
+unless ($command =~ /^(?:get|show|changes)$/) {
 	open(my $output, '>', "$root/uci.json.new") or die;
 	print $output '{', join(', ', map { my $data = $store{$_}; json($_) . ': {' . join(', ', map { json($_) . ': ' . json($data->[1]{$_}) } @{$data->[0]}) . '}' } sort keys %store), '}';
 	close $output;
@@ -292,6 +301,38 @@ for expression in expressions:
 sys.exit(missing)
 '''
 
+# What the scripts need of jshn.sh, as lines that the fake jshn makes one object of.
+JSHN = r"""
+json_line() { JSHN_LINES="$JSHN_LINES$1$(printf '\037')$2$(printf '\037')$3$(printf '\036')"; }
+json_init() { JSHN_LINES=; }
+json_add_string() { json_line string "$1" "$2"; }
+json_add_int() { json_line int "$1" "$2"; }
+json_add_boolean() { json_line boolean "$1" "$2"; }
+json_add_object() { json_line object "$1"; }
+json_add_array() { json_line array "$1"; }
+json_close_object() { json_line close; }
+json_close_array() { json_line close; }
+json_dump() { printf '%s' "$JSHN_LINES" | jshn; }
+"""
+FAKE_JSHN = FAKE_PERL + r'''
+sub quoted { return '"' . $_[0] =~ s{(["\\\x00-\x1f])}{ sprintf '\u%04x', ord $1 }ger . '"' }
+my ($output, @ends) = ('{', '}');
+my $first = 1;
+$/ = "\036";
+while (<STDIN>) {
+	chomp;
+	my ($kind, $name, $value) = split /\037/, $_, 3;
+	if ($kind eq 'close') { $output .= pop @ends; $first = 0; next }
+	$output .= ', ' unless $first;
+	$output .= quoted($name) . ': ' if $ends[-1] eq '}';
+	$first = $kind eq 'object' || $kind eq 'array';
+	if ($kind eq 'object') { $output .= '{'; push @ends, '}' }
+	elsif ($kind eq 'array') { $output .= '['; push @ends, ']' }
+	else { $output .= $kind eq 'string' ? quoted($value) : $kind eq 'boolean' ? ($value ? 'true' : 'false') : $value }
+}
+print $output, reverse(@ends), "\n";
+'''
+
 
 PROGRAMS = tempfile.TemporaryDirectory()
 atexit.register(PROGRAMS.cleanup)
@@ -313,8 +354,9 @@ class MeshShell(unittest.TestCase):
         self.write('calls', '')
         self.write('ubus.json', '{}')
         self.write('uci.json', '{"saved": {}, "now": {}}')
-        for name, program in (('uci', FAKE_UCI), ('ubus', FAKE_UBUS), ('jsonfilter', FAKE_JSONFILTER)):
+        for name, program in (('uci', FAKE_UCI), ('ubus', FAKE_UBUS), ('jsonfilter', FAKE_JSONFILTER), ('jshn', FAKE_JSHN)):
             self.write(f'bin/{name}', program, 0o755)
+        self.write('usr/share/libubox/jshn.sh', JSHN)
         if not shutil.which('hexdump'):
             self.write('bin/hexdump', FAKE_HEXDUMP, 0o755)
         if not shutil.which('flock'):
@@ -1477,6 +1519,355 @@ const nl80211 = {
 	}
 };
 """
+
+
+class Main(MeshShell):
+    """The main router: it finds a fresh router, adds it and sends it its settings."""
+    NEW, LEASED = (':'.join(['02', '00', '00', '00', '0a', end]) for end in ('bc', 'bd'))
+    ID, NAME, IP = '020000000abc', 'cudy-tr3000-0abc', '192.168.1.2'
+    MESSAGE = '主路由需工作在路由模式并分配地址才能组网\n'
+    KEY = 'ssh-ed25519 AAAAC3+/='
+    ROUTER = {
+        'tr3600_mesh.node': 'node', 'tr3600_mesh.main': 'main', 'tr3600_mesh.node.state': 'standalone',
+        'wireless.radio0': 'wifi-device', 'wireless.radio0.band': '2g',
+        'wireless.radio1': 'wifi-device', 'wireless.radio1.band': '5g', 'wireless.radio1.country': 'CN',
+        'wireless.default_radio0': 'wifi-iface', 'wireless.default_radio0.device': 'radio0', 'wireless.default_radio0.mode': 'ap',
+        'wireless.default_radio0.ssid': 'Home', 'wireless.default_radio0.encryption': 'psk2', 'wireless.default_radio0.key': 'password',
+        'wireless.default_radio0.ieee80211k': '0',
+        'wireless.default_radio1': 'wifi-iface', 'wireless.default_radio1.device': 'radio1', 'wireless.default_radio1.mode': 'ap',
+        'wireless.default_radio1.ssid': 'Home 5G', 'wireless.default_radio1.encryption': 'sae', 'wireless.default_radio1.key': 'password5',
+        'network.cfg010f15': 'device', 'network.cfg010f15.name': 'br-lan', 'network.cfg010f15.type': 'bridge', 'network.cfg010f15.priority': '32768',
+        'network.lan': 'interface', 'network.lan.device': 'br-lan', 'network.lan.proto': 'static',
+        'dhcp.lan': 'dhcp', 'dhcp.lan.interface': 'lan', 'system.cfg01e48a': 'system', 'system.cfg01e48a.hostname': 'Main',
+    }
+    FORMED = {'tr3600_mesh.main.backhaul_ssid': 'TR-MESH-0a1b2c', 'tr3600_mesh.main.backhaul_key': 'b' * 63}
+    SATELLITE = {f'tr3600_mesh.{ID}': 'satellite', f'tr3600_mesh.{ID}.name': NAME, f'tr3600_mesh.{ID}.mac': LEASED}
+    # Whenever a script sleeps: note what the interface for pairing is made of, and give its guest an address.
+    JOIN = r"""
+        [ -e "$MESH_ROOT/nobody" ] || perl -0777 -ne '
+            my ($now) = /"now": (\{.*?\})/s;
+            exit if $now !~ /mesh_pair.vendor_elements": "([0-9a-f]+)"/;
+            my (undef, undef, undef, $token) = split /;/, pack("H*", substr $1, 12);
+            open(my $pair, ">", "$ENV{MESH_ROOT}/pair") or die; print $pair $now;
+            open(my $lease, ">>", "$ENV{MESH_ROOT}/tmp/dhcp.leases") or die; print $lease "1 LEASED IP meshjoin-$token *\n";
+        ' "$MESH_ROOT/uci.json"
+    """.replace('LEASED', LEASED).replace('IP', IP)
+    SATELLITE_ANSWERS = r"""
+        case "$*" in
+            *' leave') exit ;;
+            *' apply') cat > "$MESH_ROOT/sent"; [ ! -e "$MESH_ROOT/busy" ] || { rm "$MESH_ROOT/busy"; exit 1; }
+                [ -e "$MESH_ROOT/refuses" ] || echo "ok $(md5sum < "$MESH_ROOT/sent" | cut -c 1-32)" ;;
+        esac
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.write('proc/uptime', '1000.25 9.00\n')
+        self.write('etc/shadow', 'root:$5$salt$hash:1:0:99999:7:::\n')
+        self.write('tmp/dhcp.leases', '')
+        self.write('etc/init.d/usteer', FAKE_SHELL, 0o755)
+        self.write('etc/tr3600-mesh/id_ed25519', 'key')
+        self.tool('sleep', SLEEP)
+        self.write('hook', self.JOIN)
+        self.tool('timeout', '! ( : >&9 ) 2>/dev/null || : > "$MESH_ROOT/lock-kept"\nshift\nexec "$@"')
+        self.tool('dbclient', self.SATELLITE_ANSWERS)
+        self.tool('dropbearkey', f'case "$1" in -y) echo "Public key portion is:"; echo "{self.KEY} root@x"; echo "Fingerprint: x" ;; *) echo new > "$4"; : > "$4.pub" ;; esac')
+        self.write('var/run/tr3600-mesh/found', f'{self.NEW} -50 tr3000\n')
+        self.configure(self.ROUTER)
+        self.answer({'service event': None, 'service set': None, 'hostapd.phy1-ap2 get_status': {'status': 'ENABLED'}, 'hostapd.phy1-ap2 wps_start': None,
+                     'network.wireless status': {'radio1': {'up': True, 'pending': False, 'interfaces': [
+                         {'section': 'default_radio1', 'ifname': 'phy1-ap0'}, {'section': 'mesh_pair', 'ifname': 'phy1-ap2'}]}}})
+
+    def replace(self, settings, staged={}):
+        self.write('uci.json', json.dumps({'saved': settings, 'now': {**settings, **staged}}))
+
+    def store(self):
+        return json.loads((self.root / 'uci.json').read_text(encoding='utf-8'))
+
+    def main(self, code, *args, stdin=''):
+        libraries = ''.join(f'. "{self.root}/usr/lib/tr3600-mesh/{name}.sh"\n' for name in ('fresh', 'satellite', 'main'))
+        return self.run_common(libraries + code, *args, stdin=stdin)
+
+    def progress(self):
+        return json.loads((self.root / 'var/run/tr3600-mesh/pair.json').read_text(encoding='utf-8'))
+
+    def nothing_left(self):
+        self.assertEqual([key for data in self.store().values() for key in data if 'mesh_pair' in key], [])
+
+    def pair(self, stage='done'):
+        """Run the background part. Gives the settings of the interface for pairing."""
+        result = self.run_mesh('pair', self.NEW)
+        self.assertEqual((result.returncode == 0, self.progress()['stage']), (stage == 'done', stage), result.stderr)
+        self.nothing_left()
+        self.assertFalse((self.root / 'lock-kept').exists())
+        self.assertEqual(self.calls('wifi')[-1], ['wifi', 'reload'])
+        path = self.root / 'pair'
+        found = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        return {key.split('.')[2]: value for key, value in found.items() if key.startswith('wireless.mesh_pair.')}
+
+    def refused(self, message, bssid=NEW):
+        """Adding fails with this message and changes nothing."""
+        before = self.store()
+        result = self.run_mesh('add', bssid)
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertRegex(result.stderr, message)
+        self.assertEqual((self.store(), self.calls('wifi'), self.calls('ubus', 'call', 'service', 'set')), (before, [], []))
+
+    # Whether a router may be added
+
+    def test_bypass_main_cannot_add(self):
+        for change in ({'network.lan.proto': 'dhcp'}, {'dhcp.lan.ignore': '1'}):
+            with self.subTest(change=change):
+                self.replace({**self.ROUTER, **change})
+                self.refused(f'^{self.MESSAGE}$')
+        self.replace(self.ROUTER)
+        self.assertEqual(self.main('main_eligible').returncode, 0)
+
+    def test_settings_that_cannot_be_sent_are_refused_first(self):
+        band = 'wireless.default_radio1'
+        for change, message in (({f'{band}.encryption': 'wpa3-mixed'}, '5G.*加密'), ({f'{band}.disabled': '1'}, '5G.*关闭'), ({'wireless.radio0.disabled': '1'}, '2.4G.*关闭'),
+                                ({f'{band}.mode': 'sta'}, '没有找到 5G'), ({f'{band}.key': 'secret-1\n'}, '5G.*换行'), ({f'{band}.ssid': 'a\nb'}, '5G.*换行'),
+                                ({f'{band}.key': ''}, '5G.*无效'), ({'system.cfg01e48a.hostname': 'a\nb'}, '主机名'), ({'wireless.radio1.country': 'C1'}, '国家'),
+                                ({'tr3600_mesh.node.state': 'satellite'}, '不能添加')):
+            with self.subTest(change=change):
+                self.replace({key: value for key, value in {**self.ROUTER, **change}.items() if value})
+                self.refused(message)
+        self.replace(self.ROUTER)
+        for bssid in ('', 'x', self.NEW.upper(), self.NEW + '\n', self.NEW + ':00', self.NEW.replace(':', '-')):
+            self.refused('地址无效', bssid)
+        self.write('etc/shadow', 'root:::0:99999:7:::\n')
+        self.refused('管理密码')
+
+    def test_unsaved_changes_of_others_are_not_saved(self):
+        self.replace(self.ROUTER, {'wireless.default_radio0.ssid': 'half'})
+        self.refused('未保存')
+
+    def test_add_starts_one_pairing_with_procd(self):
+        result = self.run_mesh('add', self.NEW)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        # Not in the cgroup of the caller, nor in that of our daemon.
+        call = self.calls('ubus', 'call', 'service', 'set')[0]
+        self.assertEqual(json.loads(call[4]), {'name': 'tr3600-mesh-pair', 'instances': {'pair': {
+            'command': [f'{self.root}/usr/libexec/tr3600-mesh', 'pair', self.NEW], 'stderr': True}}})
+        self.assertEqual(self.progress()['stage'], 'pairing')
+        # Now it runs, or has just begun to.
+        self.write('calls', '')
+        self.answer({'service list': {'tr3600-mesh-pair': {'instances': {'pair': {'running': True}}}}})
+        self.refused('另一台')
+        self.assertEqual(json.loads(self.run_mesh('progress').stdout)['stage'], 'pairing')
+        self.answer({'service list': {}})
+        with (self.root / 'var/run/tr3600-mesh/pair.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.refused('另一台')
+        # It was killed.
+        self.assertEqual(json.loads(self.run_mesh('progress').stdout)['stage'], 'failed')
+
+    # Searching
+
+    def test_scan_lists_only_fresh_routers(self):
+        text = (ROOT / 'tests/fixtures/mesh/iw-scan-tr3600.txt').read_text(encoding='utf-8')
+        text = re.sub('@MAC(.)@', lambda found: ':'.join(['02', '00', '00', '00', '00', '0' + found[1]]), text)
+        lines = []
+        for block in re.split(r'(?m)^BSS ', text)[1:]:
+            mark = re.search(r'OUI 02:54:52, data: 6d((?: [0-9a-f]{2})+)', block)
+            if mark:
+                lines.append((block[:17], int(float(re.search(r'signal: (\S+)', block)[1])), bytes.fromhex(mark[1]).decode()))
+        self.assertEqual(len(lines), 1)
+        bad = [(self.NEW, -40, f'1;invite;{self.NEW};0a1b2c3d;CN'), (self.NEW, -40, '1;fresh;tr3600"'), (self.NEW, -40, '1;fresh;x'),
+               ('$(x)', -40, '1;fresh;tr3600'), (self.NEW, '1,2', '1;fresh;tr3600'), (self.NEW, -40, '2;fresh;tr3600')]
+        self.write('scan', ''.join('\t'.join(map(str, line)) + '\n' for line in bad + lines * 2))
+        self.write('usr/libexec/tr3600-mesh-scan', FAKE_SHELL + 'cat "$MESH_ROOT/scan"\n', 0o755)
+        result = self.run_mesh('scan')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(json.loads(result.stdout), [{'bssid': lines[0][0], 'model': lines[0][2].split(';')[2], 'signal': lines[0][1]}])
+        self.assertEqual(self.calls('tr3600-mesh-scan'), [['tr3600-mesh-scan', 'phy1-ap0']])
+        self.write('scan', '')
+        self.assertEqual(json.loads(self.run_mesh('scan').stdout), [])
+        self.write('usr/libexec/tr3600-mesh-scan', '#!/bin/sh\nexit 1\n', 0o755)
+        result = self.run_mesh('scan')
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertIn('搜索失败', result.stderr)
+
+    # Adding
+
+    def test_first_add_forms_the_mesh(self):
+        (self.root / 'etc/tr3600-mesh/id_ed25519').unlink()
+        self.pair()
+        after = self.settings()
+        backhaul = {key.split('.')[2]: value for key, value in after.items() if key.startswith('wireless.mesh_bh.')}
+        ssid, key = backhaul.pop('ssid'), backhaul.pop('key')
+        self.assertRegex(ssid, '^TR-MESH-[0-9a-f]{6}$')
+        self.assertRegex(key, '^[0-9a-f]{63}$')
+        self.assertEqual(backhaul, {'device': 'radio1', 'mode': 'ap', 'network': 'lan', 'hidden': '1', 'encryption': 'psk2', 'multi_ap': '1', 'wds': '1'})
+        self.assertEqual((after['tr3600_mesh.main.backhaul_ssid'], after['tr3600_mesh.main.backhaul_key']), (ssid, key))
+        self.assertEqual([after[f'network.cfg010f15.{name}'] for name in ('stp', 'priority')] + [after['wireless.radio1.background_radar']], ['1', '4096', '1'])
+        self.assertEqual([after[f'wireless.default_radio{n}.{name}'] for n in (0, 1) for name in ('ieee80211k', 'bss_transition')], ['1'] * 4)
+        self.assertEqual(self.calls('usteer'), [['usteer', 'enable'], ['usteer', 'start']])
+        self.assertEqual(sorted(path.name for path in (self.root / 'etc/tr3600-mesh').iterdir()), ['id_ed25519'])
+        satellite = {name: after[f'tr3600_mesh.{self.ID}.{name}'] for name in ('bssid', 'model', 'name', 'mac')}
+        self.assertEqual(satellite, {'bssid': self.NEW, 'model': 'tr3000', 'name': self.NAME, 'mac': self.LEASED})
+        self.assertRegex(after[f'tr3600_mesh.{self.ID}.added'], '^[0-9]+$')
+        # The init script starts the daemon for it.
+        self.assertEqual(json.loads(self.calls('ubus', 'call', 'service', 'event')[0][4])['data'], {'package': 'tr3600_mesh'})
+        # The second one changes nothing but its own section.
+        self.write('calls', '')
+        self.write('tmp/dhcp.leases', '')
+        self.pair()
+        now = self.settings()
+        now[f'tr3600_mesh.{self.ID}.added'] = after[f'tr3600_mesh.{self.ID}.added']
+        self.assertEqual((now, self.calls('usteer')), (after, []))
+        self.assertEqual([call[-1] for call in self.calls('uci') if 'commit' in call], ['tr3600_mesh'])
+        self.assertEqual(self.calls('wifi'), [['wifi', 'reload']] * 2)
+
+    def test_pairing_bss_ignores_fronthaul_encryption(self):
+        for encryption, country in (('sae', 'CN'), ('none', ''), ('psk-mixed', 'DE')):
+            with self.subTest(encryption=encryption):
+                self.replace({**self.ROUTER, 'wireless.default_radio1.encryption': encryption, 'wireless.radio1.country': country or '00'})
+                self.write('tmp/dhcp.leases', '')
+                pair = self.pair()
+                saved = self.settings()
+                self.assertEqual({name: pair[name] for name in ('device', 'mode', 'encryption', 'wps_pushbutton', 'multi_ap', 'multi_ap_backhaul_ssid', 'multi_ap_backhaul_key')},
+                                 {'device': 'radio1', 'mode': 'ap', 'encryption': 'psk2', 'wps_pushbutton': '1', 'multi_ap': '2',
+                                  'multi_ap_backhaul_ssid': saved['wireless.mesh_bh.ssid'], 'multi_ap_backhaul_key': saved['wireless.mesh_bh.key']})
+                token = re.search('meshjoin-([0-9a-f]{8}) ', (self.root / 'tmp/dhcp.leases').read_text())[1]
+                payload = f"1;invite;{self.NEW};{token};{country or '00'}"
+                self.assertEqual(pair['vendor_elements'], self.run_common('mesh_ie_hex "$1"', payload).stdout.strip())
+                self.assertEqual([saved[f'wireless.default_radio1.{name}'] for name in ('ssid', 'encryption', 'key')], ['Home 5G', encryption, 'password5'])
+
+    def test_pairing_bss_removed_on_failure(self):
+        self.write('nobody', '')
+        os.environ['MESH_PAIR_TIMEOUT'] = '30'
+        self.addCleanup(os.environ.pop, 'MESH_PAIR_TIMEOUT')
+        self.pair('failed')
+        self.assertIn('没有响应', self.progress()['message'])
+        self.assertLess(float((self.root / 'proc/uptime').read_text().split()[0]), 1100)
+        # As it was before, options that were not set too.
+        self.assertEqual(self.settings(), self.ROUTER)
+        self.assertEqual(self.calls('usteer')[-2:], [['usteer', 'disable'], ['usteer', 'stop']])
+        (self.root / 'nobody').unlink()
+        self.write('refuses', '')
+        self.write('calls', '')
+        self.pair('failed')
+        self.assertIn('没有发送成功', self.progress()['message'])
+        self.assertEqual(self.settings(), self.ROUTER)
+        # A bounded number of times, and then it need not wait for its time limit.
+        self.assertEqual([call[-1].split()[-1] for call in self.calls('dbclient')], ['apply'] * 5 + ['leave'])
+        self.assertNotIn('password', self.progress()['message'])
+        # The mesh of others stays.
+        self.configure({**self.FORMED, **self.SATELLITE, 'wireless.mesh_bh': 'wifi-iface'})
+        before = self.settings()
+        self.pair('failed')
+        self.assertEqual(self.settings(), before)
+
+    def test_a_busy_satellite_is_asked_again(self):
+        self.write('busy', '')
+        self.pair()
+        self.assertEqual(len(self.calls('dbclient')), 2)
+
+    def test_a_pairing_that_is_stopped_cleans_up(self):
+        self.write('hook', 'kill -TERM $PPID')
+        for status in ('DFS', 'ENABLED'):
+            with self.subTest(status=status):
+                self.answer({'hostapd.phy1-ap2 get_status': {'status': status}})
+                self.pair('failed')
+                self.assertIn('中断', self.progress()['message'])
+                self.assertEqual(self.settings(), self.ROUTER)
+
+    def test_leftovers_of_a_power_cut_go_at_the_next_start(self):
+        # Somebody saved the staged settings, and there is no satellite yet.
+        old = {'tr3600_mesh.main.saved_priority': '32768', 'tr3600_mesh.main.saved_2g': 'default_radio0', 'tr3600_mesh.main.saved_2g_ieee80211k': '0'}
+        changed = {'wireless.mesh_bh': 'wifi-iface', 'wireless.mesh_bh.mode': 'ap', 'wireless.radio1.background_radar': '1', 'network.cfg010f15.stp': '1',
+                   'network.cfg010f15.priority': '4096', 'wireless.default_radio0.ieee80211k': '1', 'wireless.default_radio1.bss_transition': '1'}
+        pair = {'wireless.mesh_pair': 'wifi-iface', 'wireless.mesh_pair.mode': 'ap'}
+        self.replace({**self.ROUTER, **self.FORMED, **old, **changed, **pair})
+        start = f'procd_open_instance() {{ echo "$1"; }}; procd_set_param() {{ :; }}; procd_close_instance() {{ :; }}\n. "{self.root}/etc/init.d/tr3600-mesh"\nstart_service'
+        # Not while a router is being added.
+        self.answer({'service list': {'tr3600-mesh-pair': {'instances': {'pair': {'running': True}}}}})
+        self.execute('-c', start)
+        self.assertEqual(self.calls('wifi'), [])
+        self.answer({'service list': {}})
+        result = self.execute('-c', start)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertEqual((self.settings(), self.calls('wifi')), (self.ROUTER, [['wifi', 'reload']]))
+        # A mesh stays, and a router without one is left alone.
+        self.replace({**self.ROUTER, **self.FORMED, **changed, **pair, **self.SATELLITE})
+        self.assertEqual(self.execute('-c', start).stdout, 'daemon\nradar\n')
+        self.assertEqual(self.settings(), {**self.ROUTER, **self.FORMED, **changed, **self.SATELLITE})
+        self.replace(self.ROUTER)
+        self.write('calls', '')
+        self.execute('-c', start)
+        self.assertEqual([call for call in self.calls() if call[0] != 'uci' or 'set' in call or 'commit' in call], [])
+
+    def test_only_saved_satellites_count(self):
+        self.replace(self.ROUTER, self.SATELLITE)
+        self.assertEqual(self.run_common('mesh_has_satellites').returncode, 1)
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.configure(self.SATELLITE)
+        self.assertEqual(self.run_common('mesh_satellites').stdout, self.ID + '\n')
+
+    # The settings for a satellite
+
+    def payload(self):
+        result = self.main('main_payload "$1"', self.ID)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout
+
+    def test_payload_for_every_encryption(self):
+        for encryption in ('none', 'psk2', 'sae', 'sae-mixed'):
+            with self.subTest(encryption=encryption):
+                self.replace({**self.ROUTER, **self.FORMED, **self.SATELLITE, **{f'wireless.default_radio{n}.encryption': encryption for n in (0, 1)},
+                              'wireless.default_radio1.hidden': 'on'})
+                key = {'none': ('', '')}.get(encryption, ('password', 'password5'))
+                self.assertEqual(self.payload(), ''.join(line + '\n' for line in (
+                    'version=1', 'main_id=0a1b2c', 'main_name=Main', f'main_pubkey={self.KEY}', f'hostname={self.NAME}', 'root_hash=$5$salt$hash', 'country=CN',
+                    'backhaul_ssid=TR-MESH-0a1b2c', 'backhaul_key=' + 'b' * 63,
+                    'fh_2g_ssid=Home', f'fh_2g_encryption={encryption}', f'fh_2g_key={key[0]}', 'fh_2g_hidden=0',
+                    'fh_5g_ssid=Home 5G', f'fh_5g_encryption={encryption}', f'fh_5g_key={key[1]}', 'fh_5g_hidden=1')))
+
+    def test_payload_round_trip_keeps_odd_values(self):
+        odd = ('a b', '"q\'', 'k=v;w', 'back\\slash', '中文网络')
+        for turn in range(0, len(odd), 2):
+            values = [odd[(turn + n) % len(odd)] for n in range(5)]
+            names = ('system.cfg01e48a.hostname', *(f'wireless.default_radio{n}.{name}' for n in (0, 1) for name in ('ssid', 'key')))
+            with self.subTest(values=values):
+                self.replace({**self.ROUTER, **self.FORMED, **self.SATELLITE, **dict(zip(names, values))})
+                payload = self.payload()
+                self.replace({**Satellite.ROUTER, 'tr3600_mesh.node.state': 'joining', 'wireless.mesh_bh_sta': 'wifi-iface'})
+                result = self.run_mesh('apply', stdin=payload)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f'ok {hashlib.md5(payload.encode()).hexdigest()}\n', ''))
+                after = self.settings()
+                self.assertEqual([after[name] for name in ('tr3600_mesh.link.main_name', *names[1:])], values)
+
+    # Talking to it
+
+    def test_stale_host_key_is_forgotten(self):
+        self.write('etc/tr3600-mesh/.ssh/known_hosts', f'{self.IP} ssh-ed25519 old\n{self.IP}0 ssh-ed25519 other\n192x168.1.2 ssh-ed25519 odd\n')
+        self.tool('dbclient', 'cat "$HOME/.ssh/known_hosts" >> "$MESH_ROOT/known"\n' + self.SATELLITE_ANSWERS)
+        self.pair()
+        kept = f'{self.IP}0 ssh-ed25519 other\n192x168.1.2 ssh-ed25519 odd\n'
+        self.assertEqual((self.root / 'known').read_text(), kept)
+        self.assertEqual(self.calls('dbclient')[0], ['dbclient', '-y', '-o', 'BatchMode=yes', '-i', f'{self.root}/etc/tr3600-mesh/id_ed25519',
+                                                     f'root@{self.IP}', f'{self.root}/usr/libexec/tr3600-mesh apply'])
+        self.assertEqual(self.calls('timeout')[0][1], '30')
+        # Later a wrong key is a reason to stop.
+        self.write('etc/tr3600-mesh/.ssh/known_hosts', f'{self.IP} ssh-ed25519 new\n')
+        self.assertEqual(self.main('main_ssh "$1" report', self.ID).returncode, 0)
+        self.assertEqual((self.root / 'known').read_text(), f'{kept}{self.IP} ssh-ed25519 new\n')
+
+    def test_address_from_the_leases(self):
+        self.configure(self.SATELLITE)
+        other = self.NEW
+        for leases, expected in ((f'1 {other} 192.0.2.1 {self.NAME} *\n1 {self.LEASED} 192.0.2.2 * *\n', '192.0.2.2\n'), (f'1 {other} 192.0.2.1 {self.NAME} *\n', '192.0.2.1\n'),
+                                 (f'1 {self.LEASED} 192.0.2.256 x *\n1 {self.LEASED} -oProxy x *\nduid 0001\n1 7 2001:db8::1 {self.NAME} 0001\n', ''), ('', '')):
+            with self.subTest(leases=leases):
+                self.write('tmp/dhcp.leases', leases)
+                result = self.main('main_address "$1"', self.ID)
+                self.assertEqual((result.stdout, result.returncode == 0), (expected, bool(expected)))
+
+    def test_satellite_name(self):
+        self.pair()
+        self.assertEqual(self.settings()[f'tr3600_mesh.{self.ID}.name'], self.NAME)
+        self.assertIn(f'\nhostname={self.NAME}\n', (self.root / 'sent').read_text(encoding='utf-8'))
 
 
 @unittest.skipUnless(shutil.which(UCODE[0]), 'ucode interpreter not found')
