@@ -15,7 +15,7 @@
 | 5 | 会话的 `values.token` | `session list` 里是 `data.token`（`session get` 才是 `values`），而且输出是多个 JSON 对象，不是数组 | `ubus call session list \| jsonfilter -a -e '@[*].data.token'` | 4 |
 | 6 | 160 MHz 必含 DFS | 本固件的 wireless-regdb 补丁去掉了 CN、US 的 DFS；DE 等国家仍有 | 没有 `Radar detection` 的信道一律当可用；CN、US 下 Task 8 不会触发 | 8 |
 | 7 | CAC 期间可直接 `switch_chan` 到 36 | 雷达后重启的 AP 还没发信标，内核返回 `ENOTCONN` | 带上 `"force":true`，失败时 hostapd 会在新信道重启 | 8 |
-| 8 | 两台都开 `background_radar` 就有零等待 DFS | MT7981（TR3000）驱动固定返回不支持；MT7990（TR3600）看 EEPROM，5G 为 3 收或 3 发时不支持 | 可以照设，不支持会被忽略；TR3000 当主路由时必走降级流程 | 5、6、8 |
+| 8 | 两台都开 `background_radar` 就有零等待 DFS | MT7981（TR3000）驱动固定返回不支持；MT7990（TR3600）看 EEPROM，5G 为 3 收或 3 发时不支持 | mesh 不设这个选项：硬件支持时反而可能让 5G 起不来（见第 6 节）；主路由上用户自己设的值不动 | 5、6、8 |
 | 9 | 子路由的 5G AP 只在 CAC 期间晚起 | 回程客户端没连上时，同射频的 AP 全部停止，WPS 期间也一样 | 配对时不能指望子路由的 5G 还在广播；断回程时只剩 2.4G 和有线 | 5、10 |
 | 10 | `dbclient -y` 总能连上 | `-y` 只接受没见过的主机；同一 IP 换了主机密钥会直接退出，恢复出厂的子路由正是这样 | 配对前从 `known_hosts` 删掉该 IP 的行 | 6 |
 | 11 | 删除 `vendor_elements` 用空值即可 | ubus 方法传空串时只改内存，不更新信标 | 随后调用 `update_beacon` | 4、6 |
@@ -142,16 +142,27 @@ uci set network.<br-lan 的 device 段>.priority=4096   # 仅主路由；默认 
 **hostapd 自己的处理 [源码]**（`dfs.c` `hostapd_dfs_radar_detected`）：先发上面的事件，再处理，处理完才回答其他 ubus 请求，所以事件后的第一次 `get_status` 一般就是结果。
 
 - 有后台雷达且备用信道已检测好：立即切过去，状态一直是 `ENABLED`。
-- 否则选一个同宽度的信道。ETSI 国家从全部未禁用的信道里随机选，其他国家先找不需 CAC 的。选中的信道不需 CAC 就按 CSA 切换（10 个信标以上，约 1 秒）；要 CAC 时内核拒绝 CSA，于是重启整个射频，状态变为 `DFS`，5G 停 60 秒（天气雷达信道 10 分钟）。同宽度的都不行才缩窄。
+- 否则选一个同宽度的信道。ETSI 国家从全部未禁用的信道里随机选，其他国家先找不需 CAC 的。选中的信道不需 CAC 就按 CSA 切换（10 个信标以上，约 1 秒）；要 CAC 时内核拒绝 CSA，于是重启整个射频，状态变为 `DFS`，5G 停 60 秒（天气雷达信道也是 60 秒：本固件的 regdb 没有写 CAC 时长，内核用默认值）。同宽度的都不行才缩窄。
 - 全部信道都不可用时状态也是 `DFS`，但没有 CAC，要等 30 分钟禁用期结束。
 - 本固件另有“切换后再做 CAC”的补丁（mac80211 597、hostapd 965），需要驱动声明 `DFS_CAC_AFTER_CSA`；mt76 没有声明，所以不影响这里。
 - UCI 不变，hostapd 保存的配置也不变。
 
-**`ubus subscribe` 不会随对象消失而退出 [源码]**（`cli.c` 没有设 `remove_cb`）：射频重启或 Wi‑Fi 重载后，旧的订阅还在，但再也收不到事件。所以 `radar` 用 `ubus -t 30 subscribe`，每半分钟重新查接口名并订阅；处理过一次雷达后也马上重新订阅。两次订阅之间有很短的空隙，正好落在其中的雷达按 hostapd 自己的办法处理。
+**`ubus subscribe` 不会随对象消失而退出 [源码]**（`cli.c` 没有设 `remove_cb`）：射频重启或 Wi‑Fi 重载后，旧的订阅还在，但再也收不到事件。所以 `radar` 用 `ubus -t 30 subscribe`，每半分钟重新查接口名并订阅；处理过一次雷达后也马上重新订阅。接口还没起来、读不到信道表或订阅提前结束时，5 秒后再试。
 
-**`wifi reload` 不能让射频回到 UCI 的信道 [源码]**：设置没变时 netifd 什么都不做（`wireless-device.uc` `update`），即使重新下发，hostapd 也把相同的射频配置当作没有变化（`hostapd.uc` `radio_reload_class`）。要用 `wifi up <射频>`，它先停再启动这一个射频。所以 `restore160` 用后者；重启路由器或改了信道、频宽后，射频自然从 UCI 的信道开始，剩下的 `dfs_home` 由 `dfs_check` 识别并清除。
+每次订阅前先补查漏掉的雷达：固定信道时，hostapd 只会因为雷达自己离开，所以状态为 `DFS`、频率又不在设置的信道段内，就按雷达处理。设置的信道段内的 `DFS` 是每次启动都有的普通 CAC，不处理。为了不把刚改的设置当成雷达，还要求 netifd 已把现在的信道和频宽下发（`network.wireless status` 的 `config` 与 UCI 相同、`pending` 为假），并在 2 秒后再看一次。信道为 `auto` 时无法这样判断，漏掉的雷达按 hostapd 自己的办法处理。
 
-**后台雷达与 160 MHz 不能同时用 [源码]**：开了 `background_radar`、硬件又支持时，`hostapd_handle_dfs` 要先找一个同宽度、不需 CAC 的临时信道。ETSI 国家和日本没有这样的 160 MHz 信道，函数返回 -1，射频启动失败，状态停在 `DISABLED`，5G 不会起来。TR3000 不支持后台雷达，不受影响；TR3600 取决于检查 6 的结果。
+设置的信道段不需要雷达检测时不订阅，每分钟看一次；Wi‑Fi 设置变化后 procd 会重启 `radar`。
+
+**`wifi reload` 不能让射频回到 UCI 的信道 [源码]**：设置没变时 netifd 什么都不做（`wireless-device.uc` `update`），即使重新下发，hostapd 也把相同的射频配置当作没有变化（`hostapd.uc` `radio_reload_class`）。要用 `wifi up <射频>`，它先停再启动这一个射频。所以 `restore160` 用后者，最后一台子路由在降频期间被移除时也用它恢复；重启路由器或改了信道、频宽后，射频自然从 UCI 的信道开始，剩下的 `dfs_home` 由 `dfs_check` 识别并清除。
+
+**为什么 mesh 不设 `background_radar` [源码]**：开了它、硬件又支持、设置的信道段还没做完 CAC 时，`hostapd_handle_dfs` 要先找一个同宽度、不需 CAC 的临时信道；找不到就返回 -1，射频启动失败，状态停在 `DISABLED`，5G 不会起来。
+
+- 160 MHz：凡是这一段含 DFS 的国家都没有这样的信道，包括 00、全部 ETSI 国家、JP、KR、CA、AU、TW。CN、US、RU、GT、ID、PA 不受影响。
+- 80 MHz 以下：只有 AM、BH、TG；另外，`channels` 只列了 DFS 信道时，任何频宽都会失败。
+- ETSI 国家的 `available` 在射频重启后仍有效，所以可能到下次重启路由器才发作。
+- 子路由在任何频宽都有问题：AP 会被放到随机的临时信道，而回程客户端占着射频，一个射频只能有一个信道。
+
+TR3000 不支持后台雷达，不受影响；TR3600 取决于检查 6。不设的代价只在硬件支持的 TR3600、80 MHz 以下的 DFS 信道上：开机要静默做 CAC，雷达后先降到不需检测的信道，也不会自动切回。
 
 **切换**（对射频上所有 BSS 生效；`sec_channel_offset` 要写明，36、44、52、100、149 为 1，40、48 为 -1）：
 
@@ -169,7 +180,7 @@ ubus call hostapd.<接口> switch_chan '{"freq":5180,"bcn_count":10,"center_freq
 
 HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核拒绝切换（`nl80211.c:12794`），`force` 让 hostapd 改为在新信道重启（`ubus.c:1572-1577`）：停用再启用整个射频，包括 `mesh_bh` 在内的所有 BSS；目标不需 CAC，所以直接开始发信标。
 
-**回到原信道 [源码]**：雷达后信道 30 分钟为 `unavailable`，之后是 `usable`，只有做完 CAC 才是 `available`。没有后台雷达就不会自己变成 `available`，所以不会自动切回，由页面上的按钮来做。有后台雷达时，hostapd 一次也只检测一个备用信道，整段 160 MHz 都变成 `available` 的机会不大。
+**回到原信道 [源码]**：雷达后信道 30 分钟为 `unavailable`，之后是 `usable`，只有做完 CAC 才是 `available`。没有后台雷达就不会自己变成 `available`，所以不会自动切回，由页面上的按钮来做。mesh 不开后台雷达；用户自己开了、硬件又支持时，信道变成 `available` 后 `dfs_check` 会自动切回，但 hostapd 一次也只检测一个备用信道，整段 160 MHz 都变成 `available` 的机会不大。
 
 **[很可能]** 主路由重启射频后，子路由的回程断开，扫描所在国家允许的全部 5G 信道（`supplicant.uc` 的 `freq_list`），在 36 上重新连上。耗时 **[需真机]**。
 
@@ -211,8 +222,8 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 3. **SSH**：空密码时运行第 3 节命令并接 `</dev/null`，应直接返回。子路由恢复出厂后不清 `known_hosts` 再试，应失败；清掉后应成功。
 4. **会话**：登录网页前后各运行一次第 4 节命令，结果应由空变为有值。
 5. **RSTP**：两台开 `stp`，`logread | grep -i stp` 确认 ustpd 接管。连上网线：子路由无线回程口的 `brport/state` 应为 4。拔线，用连续 ping 记录中断时间。再测普通终端插线多久可用，并在硬件分载开启时重复。
-6. **后台雷达**：两台运行 `iw phy | grep RADAR_BACKGROUND`。预期 TR3000 没有；TR3600 待定。
-7. **DFS**：国家设为当地允许且需要 DFS 的，信道 100、160 MHz。记录主路由 CAC 时长、子路由 5G AP 何时出现。再写 `radar_trigger`，用 `ubus subscribe hostapd.<接口>` 记录事件、新信道和中断时间；在 `status` 为 `DFS` 时运行带 `force` 的 `switch_chan`，确认几秒内在 36 恢复，并记录子路由多久后重新连上。组网后再触发一次，确认由 `radar` 服务自动完成，`status` 里 `downgraded` 为真；30 分钟内 `restore160` 应被拒绝，之后应回到 160 MHz。若检查 6 有后台雷达：在这个国家和 160 MHz 下重启一次，确认 5G 能不能起来（见第 6 节）。
+6. **后台雷达**：两台运行 `iw phy | grep RADAR_BACKGROUND`。预期 TR3000 没有；TR3600 待定。mesh 不设 `background_radar`，结果只影响用户自己开它的情况。
+7. **DFS**：国家设为当地允许且需要 DFS 的，信道 100、160 MHz。记录主路由 CAC 时长、子路由 5G AP 何时出现。再写 `radar_trigger`，用 `ubus subscribe hostapd.<接口>` 记录事件、新信道和中断时间；在 `status` 为 `DFS` 时运行带 `force` 的 `switch_chan`，确认几秒内在 36 恢复，并记录子路由多久后重新连上。组网后再触发一次，确认由 `radar` 服务自动完成，`status` 里 `downgraded` 为真；30 分钟内 `restore160` 应被拒绝，之后应回到 160 MHz。再触发一次并在降频期间移除最后一台子路由，确认 5G 自己回到 160 MHz（雷达后 30 分钟内 hostapd 可能改用另一段 160 MHz）。若检查 6 有后台雷达：手动设 `background_radar 1`，在这个国家和 160 MHz 下重启一次，确认 5G 是否如第 6 节所说起不来，然后删掉该选项。
 8. **恢复出厂**：在子路由执行 `firstboot -y; reboot`，确认回到初始化状态。
 9. **替换夹具**：用真实输出替换 `tests/fixtures/mesh/` 的合成文件，MAC 换成占位符，SSID 和会话 ID 换成虚构值。
 10. 用备份 `sysupgrade -r` 还原两台，确认网络恢复。

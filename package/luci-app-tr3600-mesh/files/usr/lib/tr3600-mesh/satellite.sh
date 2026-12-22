@@ -61,7 +61,8 @@ satellite_convert() {
 
 	uci -q set wireless.mesh_bh_sta=wifi-iface &&
 		mesh_set wireless.mesh_bh_sta device "$radio" mode sta network lan multi_ap 1 encryption wps &&
-		mesh_set "wireless.$radio" background_radar 1 || return 1
+		# With it the access point would start on another channel than the backhaul, or not at all.
+		mesh_set "wireless.$radio" background_radar '' || return 1
 	# Without a password yet, these would open the LAN of the main router to anybody.
 	for name in $(mesh_sections wifi-iface); do
 		case "$name" in mesh_*) continue ;; esac

@@ -1,5 +1,5 @@
 # The main router: finds fresh routers, adds them to its mesh and sends them its
-# settings. Needs common.sh; adding one also needs fresh.sh. Sourced, not run.
+# settings. Needs common.sh and dfs.sh; adding one also needs fresh.sh. Sourced, not run.
 # What the user gets to read is on stderr or in pair.json, in Chinese.
 
 MAIN_HOME=/etc/tr3600-mesh
@@ -226,8 +226,7 @@ main_form() {
 		chmod 0600 /etc/config/tr3600_mesh
 		{ uci -q get tr3600_mesh.main >/dev/null || uci -q set tr3600_mesh.main=main; } &&
 			mesh_set tr3600_mesh.main backhaul_ssid "TR-MESH-$ssid" backhaul_key "${key%?}" saved_usteer "$usteer" \
-				saved_stp "$(uci -q get "network.$bridge.stp")" saved_priority "$(uci -q get "network.$bridge.priority")" \
-				saved_background_radar "$(uci -q get "wireless.$radio.background_radar")" || { uci -q revert tr3600_mesh; return 1; }
+				saved_stp "$(uci -q get "network.$bridge.stp")" saved_priority "$(uci -q get "network.$bridge.priority")" || { uci -q revert tr3600_mesh; return 1; }
 		for band in 2g 5g; do
 			section=$(mesh_fronthaul "$band") && mesh_set tr3600_mesh.main "saved_$band" "$section" || { uci -q revert tr3600_mesh; return 1; }
 			for option in ieee80211k bss_transition; do
@@ -243,7 +242,6 @@ main_form() {
 	uci -q set wireless.mesh_bh=wifi-iface &&
 		mesh_set wireless.mesh_bh device "$radio" mode ap network lan ssid "$(mesh_saved main.backhaul_ssid)" hidden 1 \
 			encryption psk2 key "$(mesh_saved main.backhaul_key)" multi_ap 1 wds 1 &&
-		mesh_set "wireless.$radio" background_radar 1 &&
 		mesh_set "wireless.$(mesh_fronthaul 2g)" ieee80211k 1 bss_transition 1 &&
 		mesh_set "wireless.$(mesh_fronthaul 5g)" ieee80211k 1 bss_transition 1 &&
 		mesh_set "network.$bridge" stp 1 priority 4096 &&
@@ -257,11 +255,10 @@ main_form() {
 # interrupted or fails, the saved values stay and main_recover does it again. It fails
 # before it changes anything if somebody else has staged changes.
 main_teardown() {
-	local radio bridge band section option
+	local bridge band section option
 	mesh_saved main.backhaul_ssid >/dev/null || return 0
 	main_unstaged || return 1
 	! bridge=$(mesh_bridge) || mesh_set "network.$bridge" stp "$(mesh_saved main.saved_stp)" priority "$(mesh_saved main.saved_priority)"
-	! radio=$(mesh_radio 5g) || mesh_set "wireless.$radio" background_radar "$(mesh_saved main.saved_background_radar)"
 	for band in 2g 5g; do
 		# Sections without a name get another one from uci with every change.
 		section=$(mesh_saved "main.saved_$band")
@@ -274,9 +271,10 @@ main_teardown() {
 	uci -q commit wireless && uci -q commit network || return 1
 	[ -n "$(mesh_saved main.saved_usteer)" ] || [ ! -x /etc/init.d/usteer ] || { /etc/init.d/usteer disable; /etc/init.d/usteer stop; } >/dev/null 2>&1
 	sync
-	mesh_set tr3600_mesh.main backhaul_ssid '' backhaul_key '' dfs_home '' saved_usteer '' saved_stp '' saved_priority '' saved_background_radar '' \
+	mesh_set tr3600_mesh.main backhaul_ssid '' backhaul_key '' dfs_home '' saved_usteer '' saved_stp '' saved_priority '' \
 		saved_2g '' saved_2g_ieee80211k '' saved_2g_bss_transition '' saved_5g '' saved_5g_ieee80211k '' saved_5g_bss_transition '' &&
 		uci -q commit tr3600_mesh || { uci -q revert tr3600_mesh; return 1; }
+	rm -f "$MESH_RUN/lowered"
 }
 
 # Take the Wi-Fi for pairing away. It is only ever staged: netifd reads staged
@@ -291,7 +289,7 @@ main_unpair() {
 # Remove what a pairing has left, and the mesh if it has no satellite. The caller has
 # the lock. What has to wait for changes of somebody else is done at another time.
 main_tidy() {
-	local changed= status=0
+	local changed= lowered= status=0
 	if [ -e "$MESH_RUN/forming" ]; then
 		uci -q revert wireless
 		uci -q revert network
@@ -302,10 +300,13 @@ main_tidy() {
 		changed=1
 	fi
 	if mesh_saved main.backhaul_ssid >/dev/null && ! mesh_has_satellites; then
-		main_teardown || status=1
+		lowered=$(dfs_leftover)
+		main_teardown || { status=1; lowered=; }
 		changed=1
 	fi
 	[ -z "$changed" ] || wifi reload
+	# That leaves the radio on the channel it went to after a radar, and nothing would show it any more.
+	[ -z "$lowered" ] || wifi up "$lowered"
 	return $status
 }
 

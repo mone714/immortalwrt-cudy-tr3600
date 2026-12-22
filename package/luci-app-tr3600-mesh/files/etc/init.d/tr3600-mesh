@@ -20,12 +20,14 @@ start_service() {
 		fresh|joining|satellite) mesh_instance daemon ;;
 		standalone)
 			. /usr/lib/tr3600-mesh/main.sh
+			. /usr/lib/tr3600-mesh/dfs.sh
 			main_recover
 			mesh_has_satellites || return 0
 			# It sends the new settings as soon as it starts. Without the files procd would
 			# leave it alone, as its command stays the same.
 			mesh_instance daemon /etc/config/wireless /etc/config/tr3600_mesh
-			mesh_instance radar ;;
+			# Whether it has to wait for radar depends on the channel.
+			mesh_instance radar /etc/config/wireless ;;
 	esac
 }
 

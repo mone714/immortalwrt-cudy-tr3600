@@ -101,24 +101,30 @@ dfs_lowered() {
 	case "$freq" in 5180|5745) [ "$class" != 129 ] ;; *) return 1 ;; esac
 }
 
-# dfs_note <home>: save dfs_home, or delete it. Nothing starts again for that: procd only
-# looks at the file when somebody sends config.change, which this does not. If it does so later,
-# the daemon starts again and does its round early.
-dfs_note() {
-	local tries=5
-	# A commit would also save what a pairing is about to.
-	while [ -n "$(uci -q changes tr3600_mesh)" ]; do
-		tries=$((tries - 1))
-		[ "$tries" -gt 0 ] || return 1
-		sleep 1
-	done
-	mesh_set tr3600_mesh.main dfs_home "$1" && uci -q commit tr3600_mesh || { uci -q revert tr3600_mesh; return 1; }
+# What the settings asked for when the radio was moved, if it was. The run file has it from
+# before the move until it is saved, so it is the newer one. A restart of the router ends both
+# the file and the need.
+dfs_home() { cat "$MESH_RUN/lowered" 2>/dev/null || mesh_saved main.dfs_home; }
+
+# dfs_save <home>: save dfs_home, or delete it with ''. The caller has the lock. Nothing starts
+# again for that: procd only looks at the file when somebody sends config.change, which this
+# does not. If it does so later, the daemon starts again and does its round early.
+dfs_save() {
+	[ "$(mesh_saved main.dfs_home)" = "$1" ] || {
+		# A commit would also save these.
+		[ -z "$(uci -q changes tr3600_mesh)" ] || return 1
+		mesh_set tr3600_mesh.main dfs_home "$1" && uci -q commit tr3600_mesh || { uci -q revert tr3600_mesh; return 1; }
+	}
+	rm -f "$MESH_RUN/lowered"
 }
+
+# dfs_note <home>: the same for who does not have the lock. A pairing has it for minutes.
+dfs_note() { mesh_run_dir && ( main_lock && dfs_save "$1" ) 9> "$MESH_RUN/pair.lock"; }
 
 # hostapd has told of a radar. It does its part before it answers anybody, so mostly the
 # first look tells whether 5 GHz is silent now.
 dfs_on_radar() {
-	local ifname home full width channel status waited=0
+	local ifname home full width channel status note=1 waited=0
 	mesh_has_satellites && home=$(dfs_configured) && full=$(dfs_width "${home#* }") || return 0
 	while :; do
 		status=
@@ -140,17 +146,54 @@ dfs_on_radar() {
 		[ -n "$channel" ] || { echo 'tr3600-mesh: radar at 5 GHz, and there is no channel without radar detection to go to' >&2; return 0; }
 		[ "$(dfs_state "$ifname" "$channel" "$width")" != free ] || break
 	done
-	dfs_move "$ifname" "$channel" "$width" force || { echo "tr3600-mesh: radar at 5 GHz, and hostapd refused channel $channel" >&2; return 1; }
-	# Noted only when it is there, as dfs_check takes a silent radio for one that has started again.
+	# This is as good as any other channel that hostapd may choose.
+	[ "$home" = "${home#auto }" ] || [ "$full" -gt 80 ] || note=
+	# If this is stopped or cannot save it, dfs_check does.
+	[ -z "$note" ] || fresh_note lowered "$home"
+	dfs_move "$ifname" "$channel" "$width" force ||
+		{ rm -f "$MESH_RUN/lowered"; echo "tr3600-mesh: radar at 5 GHz, and hostapd refused channel $channel" >&2; return 1; }
+	# Saved only when it is there, as dfs_check takes a silent radio for one that has started again.
 	waited=0
 	until dfs_lowered; do
 		[ "$waited" -lt 15 ] || { echo "tr3600-mesh: radar at 5 GHz, and the switch to channel $channel did not work" >&2; return 1; }
 		waited=$((waited + 1))
 		sleep 1
 	done
-	# This is as good as any other channel that hostapd may choose.
-	[ "$home" = "${home#auto }" ] || [ "$full" -gt 80 ] || return 0
-	dfs_note "$home"
+	[ -n "$note" ] || return 0
+	dfs_note "$home" || {
+		fresh_note lowered "$home"
+		echo 'tr3600-mesh: 5 GHz is lowered after a radar, which could not be saved yet' >&2
+		return 1
+	}
+}
+
+# What netifd has given to hostapd, in the form of dfs_configured. Fails while it changes.
+dfs_applied() {
+	local radio status channel htmode
+	radio=$(mesh_radio 5g) && status=$(ubus call network.wireless status 2>/dev/null) || return 1
+	[ "$(jsonfilter -q -s "$status" -e "@.$radio.pending")" = false ] || return 1
+	channel=$(jsonfilter -q -s "$status" -e "@.$radio.config.channel")
+	htmode=$(jsonfilter -q -s "$status" -e "@.$radio.config.htmode")
+	echo "$channel ${htmode:-NOHT}"
+}
+
+# dfs_missed <interface>: was there a radar that nobody has told of? hostapd only leaves a
+# fixed channel by itself for that. So this is a silent radio outside of the block in the
+# settings. A check for radar inside of it is the usual one of each start.
+dfs_missed() {
+	local home first last status freq class again=1
+	home=$(dfs_configured) && dfs_block "${home% *}" "$(dfs_width "${home#* }")" || return 1
+	while :; do
+		read -r status freq class <<-END
+			$(dfs_radio "$1")
+		END
+		[ "$status" = DFS ] && { [ $(((freq - 5000) / 5)) -lt "$first" ] || [ $(((freq - 5000) / 5)) -gt "$last" ]; } &&
+			[ "$(dfs_applied)" = "$home" ] || return 1
+		# Right after other settings the radio may still be at the old ones.
+		[ -n "$again" ] || return 0
+		again=
+		sleep 2
+	done
 }
 
 # dfs_restorable <channel> <htmode>: can the radio go there without a check for radar? After
@@ -165,18 +208,20 @@ dfs_restorable() {
 # longer true.
 dfs_check() {
 	local home tries=5
-	home=$(mesh_saved main.dfs_home) && [ -n "$home" ] || return 0
+	home=$(dfs_home) && [ -n "$home" ] || return 0
 	! main_staged wireless && ! main_pairing || return 0
 	if [ "$(dfs_configured)" = "$home" ]; then
 		dfs_lowered
 		case $? in
-			0) ;;
+			0) [ ! -e "$MESH_RUN/lowered" ] || dfs_note "$home" ;;
 			1) dfs_note ''; return ;;
 			*) return 0 ;;
 		esac
 		dfs_restorable "${home% *}" "${home#* }" && dfs_move "$(mesh_ifname mesh_bh)" "${home% *}" "$(dfs_width "${home#* }")" || return 0
-		# The announcement takes a second. If it stays, the next round tries again.
-		while dfs_lowered; do
+		# The announcement takes a second. If it stays or nobody can tell, the next round looks again.
+		while :; do
+			dfs_lowered
+			[ $? != 1 ] || break
 			tries=$((tries - 1))
 			[ "$tries" -gt 0 ] || return 0
 			sleep 1
@@ -188,7 +233,7 @@ dfs_check() {
 # For the page. "auto" is only true if the next round goes back by itself.
 dfs_status() {
 	local home downgraded=false auto=false
-	home=$(mesh_saved main.dfs_home)
+	home=$(dfs_home)
 	if [ -n "$home" ] && [ "$(dfs_configured)" = "$home" ] && dfs_lowered; then
 		downgraded=true
 		! dfs_restorable "${home% *}" "${home#* }" || auto=true
@@ -206,16 +251,16 @@ dfs_restore() {
 		main_lock && ! main_pairing || { main_fail "$MAIN_BUSY"; exit 1; }
 		# The restart would put them into effect.
 		main_unstaged || exit 1
-		home=$(mesh_saved main.dfs_home)
+		home=$(dfs_home)
 		if [ -n "$home" ] && [ "$(dfs_configured)" = "$home" ]; then
 			dfs_lowered
 			case $? in
 				0) ;;
-				1) dfs_note ''; home= ;;
+				1) dfs_save ''; home= ;;
 				*) main_fail '5G 正在重新启动，请稍后再试'; exit 1 ;;
 			esac
 		else
-			[ -z "$home" ] || dfs_note ''
+			[ -z "$home" ] || dfs_save ''
 			home=
 		fi
 		[ -n "$home" ] || { main_fail '5G 没有因雷达而降频，无需恢复'; exit 1; }
@@ -225,24 +270,52 @@ dfs_restore() {
 			unavailable) main_fail '检测到雷达后 30 分钟内不能使用原来的信道，请稍后再试'; exit 1 ;;
 			forbidden) main_fail '原来的信道现在不能使用，请检查 5G 的国家代码和信道'; exit 1 ;;
 		esac
-		dfs_note '' || { main_fail '无法保存设置，请重试'; exit 1; }
+		dfs_save '' || { main_fail '无法保存设置，请重试'; exit 1; }
 		# "wifi reload" does nothing for a radio whose settings are the same.
 		wifi up "$(mesh_radio 5g)" >/dev/null
 	) 9> "$MESH_RUN/pair.lock"
 }
 
+# For the end of the mesh: the radio, if it has to start again to get back to what the
+# settings ask for. Not if hostapd would then find no channel of that width without a recent radar
+# and be silent for up to half an hour.
+dfs_leftover() {
+	local home ifname width channel
+	home=$(dfs_home) && [ "$(dfs_configured)" = "$home" ] && dfs_lowered || return 0
+	ifname=$(mesh_ifname mesh_bh) && width=$(dfs_width "${home#* }") || return 0
+	for channel in "${home% *}" 36 100 149; do
+		case "$(dfs_state "$ifname" "$channel" "$width")" in free|available|usable) mesh_radio 5g; return ;; esac
+	done
+	echo '5G 因雷达暂时降为 80 MHz，请在 30 分钟后重启路由器以恢复' >&2
+}
+
+# dfs_needed <interface>: do the settings use channels where a radar matters? 1: no. 2: nobody
+# can tell yet.
+dfs_needed() {
+	local home width channels first last
+	channels=$(dfs_channels "$1")
+	[ -n "$channels" ] && home=$(dfs_configured) || return 2
+	case "$channels" in *'Radar detection'*) ;; *) return 1 ;; esac
+	! width=$(dfs_width "${home#* }") || ! dfs_block "${home% *}" "$width" || [ "$(dfs_state "$1" "${home% *}" "$width")" != free ]
+}
+
 # Wait for radar. "ubus subscribe" does not end when its object goes, as it does with each
-# restart of the radio, and then hears nothing more. So it only gets half a minute each time.
-# Without channels that need radar detection, as in China, this only looks once a minute.
+# restart of the radio, and then hears nothing more. So it only gets half a minute each time,
+# and before the next one this looks whether a radar was missed. If the channel needs no radar
+# detection, there is nothing to wait for; procd starts this again after a change of Wi-Fi.
 dfs_watch() {
-	local ifname listener= pipe="$MESH_RUN/radar" line radar started pause
+	local ifname listener= pipe="$MESH_RUN/radar" line radar started pause needed
 	mesh_run_dir || return 1
 	trap '[ -z "$listener" ] || { kill "$listener"; wait "$listener"; } 2>/dev/null; rm -f "$pipe"; exit 143' TERM INT HUP
 	while mesh_has_satellites; do
 		radar=
-		pause=60
-		if ifname=$(mesh_ifname mesh_bh) && dfs_channels "$ifname" | grep -q 'Radar detection'; then
-			pause=5
+		pause=5
+		needed=2
+		! ifname=$(mesh_ifname mesh_bh) || { dfs_needed "$ifname"; needed=$?; }
+		if [ "$needed" = 1 ]; then
+			pause=60
+		elif [ "$needed" = 0 ]; then
+			! dfs_missed "$ifname" || dfs_on_radar
 			started=$(fresh_uptime)
 			rm -f "$pipe"
 			mkfifo "$pipe" || return 1
