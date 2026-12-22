@@ -165,9 +165,10 @@ satellite_reload() {
 # whatever happens, while everything that began in an SSH session, setsid or not, is
 # killed with the cgroup of dropbear when that stops, as it does when the LAN goes down.
 satellite_loop() {
-	local round=0 silent=0
+	local round=0 silent=0 cabled= patience=120 out= ports= pulled=0 quiet=
 	while [ "$(mesh_state)" = satellite ]; do
 		satellite_reload
+		satellite_backhaul
 		round=$((round + 1))
 		[ $((round % 12)) -ne 0 ] || satellite_address
 		sleep 5
@@ -198,6 +199,105 @@ satellite_address() {
 	# stays up, unlike with ifup. If it does answer, nothing changes.
 	[ $((silent % 3)) -ne 0 ] || ubus call network.interface renew '{"interface":"lan"}' >/dev/null 2>&1
 	return 0
+}
+
+# Whether the main router answers.
+satellite_answered() {
+	local server
+	server=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@.data.dhcpserver') &&
+		ping -c 1 -W 2 "$server" >/dev/null 2>&1
+}
+
+# One that blocks ping still asks every minute. What is older may have come over a
+# wireless connection that is gone.
+satellite_asked() {
+	local contact
+	contact=$(cat "$MESH_RUN/contact" 2>/dev/null)
+	[ -n "$contact" ] && [ $(($(fresh_uptime) - contact)) -lt 90 ]
+}
+
+# Reading fails for a port that is down.
+satellite_linked() {
+	local carrier=
+	{ read -r carrier < "/sys/class/net/$1/carrier"; } 2>/dev/null
+	[ "$carrier" = 1 ]
+}
+
+# The wired ports of the bridge with a link.
+satellite_ports() {
+	local port
+	for port in /sys/class/net/*/brport; do
+		port=${port%/brport}
+		[ ! -e "$port/phy80211" ] && satellite_linked "${port##*/}" && echo "${port##*/}"
+	done
+}
+
+# satellite_client out|back: run the 5 GHz radio without the client of the backhaul, or
+# with it again. Only staged, which netifd reads as well, so a restart undoes it. The
+# radio of 2.4 GHz goes on, as nothing changes there. Fails while settings are applied.
+satellite_client() {
+	mesh_run_dir || return 1
+	( flock -n 9 && ! satellite_pending || exit 1
+		if [ "$1" = out ]; then
+			uci -q set wireless.mesh_bh_sta.disabled=1
+		else
+			uci -q revert wireless.mesh_bh_sta.disabled
+			# Somebody else may have saved it.
+			! uci -q get wireless.mesh_bh_sta.disabled >/dev/null || uci -q delete wireless.mesh_bh_sta.disabled
+		fi ) 9> "$MESH_RUN/lock" && wifi reload
+}
+
+# While the client of the backhaul looks for the main router, hostapd keeps the access
+# point on the same radio off. That would be for good where only a cable reaches the main
+# router, so there the client is taken out after two minutes. A client that is connected
+# is left alone: RSTP chooses between it and a cable.
+# Without the cable the client has to come back. A port that lost its link tells that at
+# once, though not if a switch is in between, and a main router that restarts may drop the
+# link for a moment too. So the loss has to be seen twice in a row, and without it the
+# client comes back after ten minutes of silence, which is longer than a restart.
+# It never goes out before the main router is reached again, and each return doubles
+# the two minutes, up to 32, until it was out for an hour: a bad cable cannot make the
+# radio start over and over.
+# Uses the variables cabled to quiet of satellite_loop.
+satellite_backhaul() {
+	local now ifname radio status port lost=
+	now=$(fresh_uptime)
+	if ifname=$(mesh_ifname mesh_bh_sta); then
+		if iw dev "$ifname" link 2>/dev/null | grep -q '^Connected' || ! { satellite_answered || satellite_asked; }; then
+			cabled=
+			return 0
+		fi
+		[ -n "$cabled" ] || cabled=$now
+		[ $((now - cabled)) -ge "$patience" ] && satellite_client out || return 0
+		cabled= out=$now pulled=0 quiet=
+		ports=$(satellite_ports)
+		return 0
+	fi
+	cabled=
+	[ -n "$out" ] || out=$now
+	if satellite_answered; then
+		pulled=0 quiet=
+		ports=$(satellite_ports)
+		return 0
+	fi
+	# No name is not enough: it has none either while the radio starts or is off.
+	radio=$(mesh_radio 5g) && status=$(ubus call network.wireless status 2>/dev/null) &&
+		[ "$(printf '%s\n' "$status" | jsonfilter -q -e "@.$radio.up")" = true ] &&
+		[ "$(printf '%s\n' "$status" | jsonfilter -q -e "@.$radio.pending")" = false ] &&
+		! printf '%s\n' "$status" | jsonfilter -q -e '@[*].interfaces[@.section="mesh_bh_sta"].section' >/dev/null || return 0
+	for port in $ports; do satellite_linked "$port" || lost=1; done
+	if [ -n "$lost" ]; then
+		# Whatever it has asked before that.
+		pulled=$((pulled + 1))
+	else
+		pulled=0
+		! satellite_asked || { quiet=; return 0; }
+	fi
+	[ -n "$quiet" ] || quiet=$now
+	[ "$pulled" -ge 2 ] || [ $((now - quiet)) -ge 600 ] || return 0
+	satellite_client back || return 0
+	if [ $((now - out)) -ge 3600 ]; then patience=120; elif [ "$patience" -lt 1920 ]; then patience=$((patience * 2)); fi
+	out=
 }
 
 # Do not claim to have the settings of the last time any more.
@@ -243,7 +343,7 @@ satellite_apply() {
 
 # The work of satellite_apply, with its names of files.
 satellite_take() {
-	local LC_ALL=C line key value seen= hash ip radio2 radio5 band2 band5 changed='usteer system network wireless' config
+	local LC_ALL=C line key value seen= hash ip out radio2 radio5 band2 band5 changed='usteer system network wireless' config
 	local version main_id main_name main_pubkey hostname root_hash country backhaul_ssid backhaul_key
 	local ssid2 encryption2 key2 hidden2 ssid5 encryption5 key5 hidden5
 	while IFS= read -r line; do
@@ -311,6 +411,8 @@ satellite_take() {
 			printf '%s\n' "$line" || exit 1
 		done < /etc/shadow > "$shadow" ) || return 1
 
+	# Without a client only for now, see satellite_client: that is not to be saved.
+	out=$(uci -q get wireless.mesh_bh_sta.disabled)
 	[ "$country" != 00 ] || country=
 	mesh_set 'usteer.@usteer[0]' network lan &&
 		mesh_set 'system.@system[0]' hostname "$hostname" &&
@@ -319,7 +421,7 @@ satellite_take() {
 		mesh_set "wireless.$radio5" country "$country" &&
 		mesh_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
 		mesh_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
-		mesh_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 ||
+		mesh_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 disabled '' ||
 		{ satellite_revert $changed; return 1; }
 	# If this is interrupted, neither the old settings nor the new ones are complete.
 	satellite_unapplied || { satellite_revert $changed; return 1; }
@@ -330,6 +432,7 @@ satellite_take() {
 	for config in $changed; do
 		uci -q commit "$config" || { satellite_revert $changed; return 1; }
 	done
+	[ "$out" != 1 ] || uci -q set wireless.mesh_bh_sta.disabled=1
 	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer enable
 	# The state and the hash last, and only when all the rest is saved: until then a
 	# satellite in the making still resets itself, and the main router sends the settings

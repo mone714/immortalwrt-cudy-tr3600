@@ -16,7 +16,7 @@
 | 6 | 160 MHz 必含 DFS | 本固件的 wireless-regdb 补丁去掉了 CN、US 的 DFS；DE 等国家仍有 | 没有 `Radar detection` 的信道一律当可用；CN、US 下 Task 8 不会触发 | 8 |
 | 7 | CAC 期间可直接 `switch_chan` 到 36 | 雷达后重启的 AP 还没发信标，内核返回 `ENOTCONN` | 带上 `"force":true`，失败时 hostapd 会在新信道重启 | 8 |
 | 8 | 两台都开 `background_radar` 就有零等待 DFS | MT7981（TR3000）驱动固定返回不支持；MT7990（TR3600）看 EEPROM，5G 为 3 收或 3 发时不支持 | mesh 不设这个选项：硬件支持时反而可能让 5G 起不来（见第 6 节）；主路由上用户自己设的值不动 | 5、6、8 |
-| 9 | 子路由的 5G AP 只在 CAC 期间晚起 | 回程客户端没连上时，同射频的 AP 全部停止，WPS 期间也一样 | 配对时不能指望子路由的 5G 还在广播；断回程时只剩 2.4G 和有线 | 5、10 |
+| 9 | 子路由的 5G AP 只在 CAC 期间晚起 | 回程客户端没连上时，同射频的 AP 全部停止，WPS 期间也一样 | 配对时不能指望子路由的 5G 还在广播；断回程时只剩 2.4G 和有线。只有网线能到主路由时，暂时停用客户端，见第 6 节 | 5、10、12 |
 | 10 | `dbclient -y` 总能连上 | `-y` 只接受没见过的主机；同一 IP 换了主机密钥会直接退出，恢复出厂的子路由正是这样 | 配对前从 `known_hosts` 删掉该 IP 的行 | 6 |
 | 11 | 删除 `vendor_elements` 用空值即可 | ubus 方法传空串时只改内存，不更新信标 | 随后调用 `update_beacon` | 4、6 |
 | 12 | 停用的服务名 `AdGuardHome` | 软件源的脚本叫 `adguardhome`；LuCI 社区版 Tailscale 另有 `tailscale-settings` | 用小写名并加上后者 | 5 |
@@ -194,6 +194,15 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 
 **回程客户端与 AP 同射频 [源码]**：客户端未连接时 AP 停止；连上后 AP 在同一信道启动，宽度取两者较小值；主路由切信道时一起跟随（`hostapd.uc` `apsta_state`）。DFS 信道上子路由 AP 仍要自己做 CAC。**[需真机]** 客户端在线时 CAC 能否完成。
 
+**只有网线能到主路由时 [源码]**：客户端状态为 `SCANNING`、`DISCONNECTED`、`AUTHENTICATING` 时，`wpa_supplicant.uc` `iface_hostapd_notify` 通知 hostapd 停止 AP，没有时限；只有 `COMPLETED`（跟随信道）、`INACTIVE`、`INTERFACE_DISABLED` 才启动。主路由的 5G 收不到或关着时，子路由的 5G 就一直不开。所以 `satellite_backhaul` 在两分钟内一直没连上、而主路由一直能到达时停用客户端：
+
+- 只暂存 `wireless.mesh_bh_sta.disabled=1`，再 `wifi reload`。netifd 读得到暂存的值，重启后消失；`satellite_apply` 提交时去掉它，提交后重新暂存。
+- 没有用 `wpa_supplicant.<接口> control` 的 `DISABLE_NETWORK`：那样 AP 也会启动，但 hostapd 的配置里留着上次跟随的信道和频宽（`ucode.c` `uc_hostapd_iface_start` 直接改 `conf`）。去掉客户端则 `channel_follow` 改变，`radio_reload_class` 返回 `restart`，按子路由自己的设置重建。
+- 2.4G 的设置没变，netifd 不动它（`wireless-device.uc` `update`）。
+- 首次启动时 5G 的信道是第一个可用信道，即 36，80 MHz（`mac80211.uc`、`wifi-detect.uc`）。信道 `auto` 时 hostapd 自己选（编入了 ACS）。国家为 CN、US、多数 ETSI 国家或未设置时直接可用；AM、BH、EC、TG 要先做 CAC；BD、BO、BZ、NG、PK、DZ、YE 不允许 36，CU 不允许在 36 上开 AP，CF、GU、KP、KR、SV、WS 在 36 上不到 80 MHz，这些国家要在子路由上自己改信道或频宽，否则 5G 可能仍不开。`apply` 不改信道和频宽。
+- 恢复客户端：主路由不再回应，并且原来有链路的网口连续两次（约 5–14 秒）没有链路。网线直连时，主路由重启也会让链路断开，**[需真机]** 断多久；超过这个时间就恢复一次客户端，主路由回来后再等两分钟以上。中间有交换机时看不到链路变化，10 分钟没有回应才恢复。每恢复一次，下次停用前的等待加倍（2、4……最长 32 分钟），停用满一小时后重新从 2 分钟算起。
+- 环路：停用时没有无线口。恢复时它像开机时一样作为新端口加入网桥，内核先置为阻塞（`br_stp_if.c` `br_init_port`），由 ustpd 决定是否放行，与网线哪个先回来无关。
+
 ## 7. netifd、procd 与首次启动
 
 - **[源码]** 有 `setsid`、`flock`、`md5sum`、`sha256sum`、`awk`、`timeout`、`nc`、`brctl`、`jsonfilter`、`ucode`、`dropbearkey`、`ip`（完整版）；没有 `bridge`、`ethtool`、`wpa_cli`。
@@ -231,3 +240,4 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 10. 用备份 `sysupgrade -r` 还原两台，确认网络恢复。
 11. **设置变化后重新连上**：依次改主路由的 5G 信道（子路由的国家允许的）和 LAN 地址，确认只有无线回程的子路由重新在线并同步：改信道后几分钟内，改 LAN 地址后约 8 分钟（180 秒没有联系，再加三分钟没有回应，之后才重新申请地址）。
 12. **主路由长时间关机**：关掉主路由一小时以上，子路由 2.4G 和网线上的设备应一直保持连接，子路由的管理页仍能按原地址打开；重新开机后子路由自行恢复。已知限制：主路由改用子路由旧国家不允许的国家和信道后，只有无线回程的子路由会一直离线，直到用网线接到主路由（随即取得新设置）或恢复出厂。
+13. **只有网线能到主路由**：关掉主路由的 5G（或把子路由放远），子路由用网线接到主路由。约 2 分钟后子路由自己的 5G 应出现在它自己的信道上，2.4G 的设备不断开，主路由页面显示有线。重新打开主路由的 5G 后拔线，记录多久连上无线回程（目标约 20 秒），再插回网线，确认没有环路。分别在网线直连和中间有交换机时重启主路由，记录子路由网口的 `carrier` 断开多久、5G 是否变化。子路由信道设为 `auto` 再试一次。

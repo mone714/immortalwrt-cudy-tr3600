@@ -855,6 +855,9 @@ until tail -n 1 "$MESH_ROOT/calls" | grep -q wps_start; do /bin/sleep 0.02; done
 exec /bin/sleep 50
 """
 
+# The variables of satellite_loop.
+SATELLITE_START = re.search(r'local (round=0 .*)', (FILES / 'usr/lib/tr3600-mesh/satellite.sh').read_text(encoding='utf-8'))[1]
+
 
 class Satellite(MeshShell):
     """From an invitation to an access point of the main router, and back."""
@@ -1610,6 +1613,177 @@ class Satellite(MeshShell):
         self.hook('[ $now -lt 3450 ] || { uci set tr3600_mesh.node.state=x; uci commit tr3600_mesh; }')
         self.assertEqual(self.run_mesh('daemon').returncode, 0)
         self.assertEqual(self.calls('ping'), [['ping', '-c', '1', '-W', '2', '192.0.2.1']] * 2)
+
+    # A 5 GHz Wi-Fi of its own while the main router is only reached over a cable
+
+    def cabled(self, world, minutes, step=5, start='', setup=True):
+        """The daemon of a satellite on eth0 for some minutes. The world sets, by the seconds in $t: main (answers),
+        near (the client connects), eth0 and eth1 (link). When the client went out and came back, as (seconds, what)."""
+        if setup:
+            self.satellite()
+        # netifd takes over what is staged too.
+        for name, sta in (('out', None), ('in', 'phy1-sta0')):
+            self.radio(sta=sta)
+            shutil.copy(self.root / 'ubus.json', self.root / f'{name}.json')
+        follow = """staged=$(uci -q get wireless.mesh_bh_sta.disabled)
+            if [ "$staged" = 1 ]; then runs=out; else runs=in; fi
+            cp "$MESH_ROOT/$runs.json" "$MESH_ROOT/ubus.json"; echo "$runs" > "$MESH_ROOT/client\""""
+        self.tool('wifi', follow)
+        self.tool('reload_config', follow)
+        for port in ('eth0', 'eth1', 'phy0-ap0'):
+            (self.root / f'sys/class/net/{port}/brport').mkdir(parents=True, exist_ok=True)
+        # A Wi-Fi that goes off is no cable.
+        (self.root / 'sys/class/net/phy0-ap0/phy80211').mkdir(exist_ok=True)
+        self.write('sys/class/net/phy0-ap0/carrier', '1\n')
+        self.write('calls', '')
+        result = self.functions(f"""{SATELLITE_START}
+            t=0 main=1 near= eth0=1 eth1=0
+            fresh_uptime() {{ echo $((5000 + t)); }}
+            ping() {{ [ -n "$main" ]; }}
+            iw() {{ if [ -n "$near" ]; then echo 'Connected to x'; else echo 'Not connected.'; fi; }}
+            # The same without starting a program for each of these.
+            mesh_ifname() {{ read -r runs < "$MESH_ROOT/client"; [ "$runs" = in ] && echo phy1-sta0; }}
+            ubus() {{ case "$*" in *interface.lan*) ;; *) command ubus "$@" ;; esac; }}
+            jsonfilter() {{ case "$*" in *dhcpserver) echo 192.0.2.1 ;; *) command jsonfilter "$@" ;; esac; }}
+            {start}
+            {follow}
+            while [ "$t" -lt {int(minutes * 60)} ]; do
+                {world}
+                echo "$eth0" > "$MESH_ROOT/sys/class/net/eth0/carrier"
+                echo "$eth1" > "$MESH_ROOT/sys/class/net/eth1/carrier"
+                printf '%s\\037' at "$t" "$(printf '\\036')" >> "$MESH_ROOT/calls"
+                satellite_reload
+                satellite_backhaul
+                t=$((t + {step}))
+            done""")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        changes, now, out = [], 0, None
+        for call in self.calls():
+            if call[0] == 'at':
+                now = int(call[1])
+            elif call[0] == 'batch' and call[1] == 'set' or call[0] == 'uci' and {'set', 'revert', 'delete'} & set(call):
+                if 'mesh_bh_sta.disabled' in call[-1]:
+                    out = 'out' if call[-1].endswith('=1') else 'back'
+            elif call[0] == 'wifi':
+                # Never "wifi up": netifd then leaves the radio of 2.4 GHz alone, as nothing changed there.
+                self.assertEqual(call, ['wifi', 'reload'])
+                changes.append((now, out))
+        return changes
+
+    def out(self):
+        """Whether netifd runs without the client."""
+        return 'mesh_bh_sta' not in json.loads((self.root / 'ubus.json').read_text(encoding='utf-8'))['network.wireless status']
+
+    def test_cabled_out_of_reach_gets_its_own_5g(self):
+        self.assertEqual(self.cabled(':', 20, step=15), [(120, 'out')])
+        self.assertTrue(self.out())
+        # Nothing is saved, and the main router sees a satellite on a cable.
+        self.assertNotIn('wireless.mesh_bh_sta.disabled', self.settings())
+        self.assertEqual(self.report()['backhaul'], 'wired')
+
+    def test_a_break_starts_the_two_minutes_again(self):
+        self.assertEqual(self.cabled('main=1; [ $t != 100 ] || main=', 4), [(225, 'out')])
+        self.assertEqual(self.cabled('near=; [ $t != 100 ] || near=1', 4), [(225, 'out')])
+
+    def test_a_connected_client_is_never_touched(self):
+        self.assertEqual(self.cabled('near=1; [ $t -lt 300 ] || eth0=0; [ $t -lt 600 ] || eth0=1; [ $t -lt 900 ] || main=', 20, step=15), [])
+
+    def test_the_client_stays_while_the_main_router_is_not_reached(self):
+        self.assertEqual(self.cabled('main=', 30, step=15), [])
+        # It asked just before the wireless connection was lost.
+        self.assertEqual(self.cabled('main=', 10, start='fresh_note contact 4990'), [])
+
+    def test_a_main_router_on_the_cable_that_blocks_ping(self):
+        self.assertEqual(self.cabled('main=; [ $((t % 60)) != 0 ] || fresh_note contact $((5000 + t))', 12), [(120, 'out')])
+
+    def test_a_pulled_cable_brings_the_client_back(self):
+        # With and without a computer on the other port, and with the wireless connection that follows or not.
+        # The main router has asked just before.
+        asks = '[ $t -ge 300 ] || [ $((t % 60)) != 55 ] || fresh_note contact $((5000 + t))'
+        for more in (asks, 'eth1=1', '[ $t -lt 310 ] || near=1'):
+            with self.subTest(more=more):
+                changes = self.cabled(f'{more}; [ $t -lt 300 ] || {{ eth0=0; main=; }}', 12)
+                self.assertEqual(changes, [(120, 'out'), (305, 'back')])
+                self.assertFalse(self.out())
+
+    def test_other_cables_do_not_matter(self):
+        self.assertEqual(self.cabled('eth1=$((t / 60 % 2))', 10), [(120, 'out')])
+
+    def test_a_restart_of_the_main_router_changes_nothing(self):
+        # Three minutes, in which its port loses the link for a moment. A single ping may get lost too.
+        world = 'main=1 eth0=1; [ $t -lt 300 ] || [ $t -ge 480 ] || { main=; echo 0 > "$MESH_ROOT/sys/class/net/phy0-ap0/carrier"; }; case $t in 300|400) eth0=0 ;; 600) main= ;; esac'
+        self.assertEqual(self.cabled(world, 16), [(120, 'out')])
+
+    def test_a_main_router_that_stays_silent(self):
+        # The cable may be pulled at the far side of a switch. Once is enough, however long it takes.
+        self.assertEqual(self.cabled('[ $t -lt 300 ] || main=', 60, step=15), [(120, 'out'), (900, 'back')])
+
+    def test_a_flapping_cable_is_bounded(self):
+        # Pulled for a minute as soon as the radio runs without the client.
+        world = 'if [ -n "$pull" ] && [ $t -lt $pull ]; then main= eth0=0; else main=1 eth0=1 pull=; read -r runs < "$MESH_ROOT/client"; [ "$runs" = in ] || pull=$((t + 90)); fi'
+        changes = self.cabled(world, 90, step=30, start='pull=')
+        self.assertEqual([what for _, what in changes], ['out', 'back'] * 5)
+        gaps = [after - before for (before, what), (after, _) in zip(changes, changes[1:]) if what == 'back']
+        self.assertEqual(gaps, sorted(gaps))
+        self.assertGreater(gaps[-1], 1800)
+
+    def test_a_long_time_on_the_cable_forgets_the_flapping(self):
+        world = 'main=1 eth0=1; case $t in 30[0-9]|31[0-9]|540[0-9]|541[0-9]) main= eth0=0 ;; esac'
+        self.assertEqual(self.cabled(world, 100, step=10), [(120, 'out'), (310, 'back'), (560, 'out'), (5410, 'back'), (5540, 'out')])
+
+    def test_apply_while_the_client_is_out(self):
+        self.assertEqual(self.cabled(':', 5), [(120, 'out')])
+        self.write('calls', '')
+        self.assertEqual(self.apply(self.payload(backhaul_key='c' * 63, fh_5g_ssid='New')).returncode, 0)
+        # Its own Wi-Fi goes on with the new settings, and what is saved has the client.
+        self.assertTrue(self.out())
+        saved = self.settings()
+        self.assertEqual((saved['wireless.mesh_bh_sta.key'], saved['wireless.default_radio1.ssid']), ('c' * 63, 'New'))
+        self.assertNotIn('wireless.mesh_bh_sta.disabled', saved)
+        # One that is refused changes nothing.
+        self.assertNotEqual(self.run_mesh('apply', stdin='x\n').returncode, 0)
+        self.assertTrue(self.out())
+        # And without the cable, the client is back with the new key.
+        self.assertEqual(self.cabled('main= eth0=0', 5, setup=False, start='ports=eth0'), [(5, 'back')])
+        self.assertEqual(self.settings(), saved)
+
+    def test_nothing_changes_during_an_apply(self):
+        self.satellite()
+        with open(self.root / 'var/run/tr3600-mesh/lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.cabled(':', 5, setup=False), [])
+        self.assertEqual(self.cabled(':', 5, setup=False), [(120, 'out')])
+
+    def test_the_client_is_back_after_a_restart(self):
+        self.cabled(':', 5)
+        self.restart()
+        self.assertEqual(self.cabled(':', 5, setup=False), [(120, 'out')])
+
+    def test_a_new_daemon_goes_on_without_the_client(self):
+        self.cabled(':', 5)
+        self.assertEqual(self.cabled('[ $t -lt 60 ] || { main= eth0=0; }', 5, setup=False), [(65, 'back')])
+
+    def test_a_radio_that_is_off_or_starting_is_left_alone(self):
+        self.cabled(':', 5)
+        status = json.loads(json.loads((self.root / 'out.json').read_text(encoding='utf-8'))['network.wireless status'])
+        for change in ({'up': False}, {'pending': True}):
+            with self.subTest(change=change):
+                status['radio1'] = {'up': True, 'pending': False, 'interfaces': [], **change}
+                self.answer({'network.wireless status': status})
+                self.write('calls', '')
+                result = self.functions(f'{SATELLITE_START}\nports=eth0\nping() {{ false; }}\necho 0 > "$MESH_ROOT/sys/class/net/eth0/carrier"\n'
+                                        'for round in 1 2 3; do satellite_backhaul; done')
+                self.assertEqual((result.returncode, result.stderr, self.calls('wifi')), (0, '', []))
+
+    def test_the_daemon_takes_care_of_the_5g(self):
+        self.satellite()
+        self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}})
+        self.tool('iw', 'echo "Not connected."')
+        self.tool('ping')
+        self.tool('wifi', 'kill $PPID')
+        self.write('calls', '')
+        self.run_mesh('daemon')
+        self.assertEqual(self.calls('wifi'), [['wifi', 'reload']])
 
     # Reporting and leaving
 
