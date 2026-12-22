@@ -163,7 +163,7 @@ fresh_expired() {
 	deadline=$(cat "$MESH_RUN/deadline" 2>/dev/null)
 	case "$deadline" in
 		''|*[!0-9]*)
-			since=$(uci -q get tr3600_mesh.node.joining_since)
+			since=$(mesh_saved node.joining_since)
 			case "$since" in ''|*[!0-9]*) ;; *) elapsed=$(($(date +%s) - since)) ;; esac
 			# The clock may have started before the time it had then.
 			[ "$elapsed" -ge 0 ] || elapsed=0

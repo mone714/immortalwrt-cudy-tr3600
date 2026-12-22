@@ -18,7 +18,14 @@ mesh_ie_hex() {
 # Marked routers near a 5 GHz interface: <bssid> TAB <signal> TAB <payload>. Fails if it could not look.
 mesh_scan() { /usr/libexec/tr3600-mesh-scan "$1"; }
 
-mesh_state() { uci -q get tr3600_mesh.node.state; }
+# mesh_saved <section>.<option>: a value of tr3600_mesh as it is on disk. A plain
+# "uci get" also shows what some process has staged, even if it was killed before
+# the commit. "saved" in this folder is a link to the file, made by the Makefile:
+# uci looks up staged changes by the name of the file, and there are none for this
+# one. Its -t and -P would not do, as they read the usual changes too.
+mesh_saved() { uci -q -c /usr/lib/tr3600-mesh get "saved.$1"; }
+
+mesh_state() { mesh_saved node.state; }
 
 mesh_model() {
 	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in

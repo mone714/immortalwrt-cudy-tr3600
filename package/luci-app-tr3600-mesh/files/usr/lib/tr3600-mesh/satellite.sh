@@ -52,10 +52,9 @@ satellite_convert() {
 		# Kept, as the interface may get another address next to that of the backhaul.
 		bssid=$(fresh_bssid) || { satellite_fail 'the 5 GHz Wi-Fi is not up'; return 1; }
 		uci -q get tr3600_mesh.node >/dev/null || uci -q set tr3600_mesh.node=node
-		satellite_set tr3600_mesh.node bssid "$bssid" joining_since "$(date +%s)" state joining || { satellite_revert tr3600_mesh; return 1; }
+		satellite_set tr3600_mesh.node bssid "$bssid" joining_since "$(date +%s)" state joining && uci -q commit tr3600_mesh ||
+			{ satellite_revert tr3600_mesh; return 1; }
 	fi
-	# Always, as uci also shows a state that an interrupted run did not save.
-	uci -q commit tr3600_mesh || { satellite_revert tr3600_mesh; return 1; }
 
 	for name in $SATELLITE_OFF; do
 		[ -x "/etc/init.d/$name" ] || continue
@@ -174,30 +173,61 @@ satellite_network() {
 	case "$4" in ''|0|1) ;; *) return 1 ;; esac
 }
 
-# Put what was committed into effect. The connection to the main router goes away
-# with it, so the caller must not wait. The note stays until it is done.
+# Settings are saved but not all in effect: "reload" until the daemon starts on
+# it, "reloading" until it is done. Both are gone after a restart, like the need for them.
+satellite_pending() { [ -e "$MESH_RUN/reload" ] || [ -e "$MESH_RUN/reloading" ]; }
+
+# Put saved settings into effect. A daemon that is killed in the middle leaves the
+# note, and the next one does it again.
 satellite_reload() {
-	setsid sh -c 'sleep 2
-		[ ! -x /etc/init.d/usteer ] || { /etc/init.d/usteer enable; /etc/init.d/usteer start; }
-		reload_config && rm -f "$0"' "$MESH_RUN/reload" </dev/null >/dev/null 2>&1 &
+	satellite_pending || return 0
+	# Not while satellite_apply is at work: it leaves the note before it has saved everything.
+	( flock -n 9 || exit 1
+		[ ! -e "$MESH_RUN/reload" ] || mv "$MESH_RUN/reload" "$MESH_RUN/reloading" ) 9> "$MESH_RUN/lock" || return 0
+	# The answer to the main router has to get out first: its connection goes away now.
+	sleep 2
+	reload_config
+	# It may take a while to start, so not before the rest.
+	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer start
+	rm -f "$MESH_RUN/reloading"
+}
+
+# The daemon of a satellite. It does the reload because procd starts it again
+# whatever happens, while everything that began in an SSH session, setsid or not, is
+# killed with the cgroup of dropbear when that stops, as it does when the LAN goes down.
+satellite_loop() {
+	while [ "$(mesh_state)" = satellite ]; do
+		satellite_reload
+		sleep 5
+	done
 }
 
 # Take over the settings on stdin and print "ok <hash>". Nothing changes unless all
 # of them are fine. An access point that has them already reloads nothing.
 satellite_apply() {
-	local payload="$MESH_RUN/payload.$$" keys="/etc/dropbear/authorized_keys.$$" shadow="/etc/shadow.mesh.$$" status
-	# An earlier one that was killed may have staged the hash without saving the settings.
+	local payload="$MESH_RUN/payload.$$" keys=/etc/dropbear/authorized_keys.new shadow=/etc/shadow.mesh tries=5 status
+	mkdir -p "$MESH_RUN" || return 1
+	( umask 077; cat > "$payload" ) || { rm -f "$payload"; return 1; }
+	# One at a time. The lock goes away with this process, however it ends.
+	exec 9> "$MESH_RUN/lock"
+	until flock -n 9; do
+		tries=$((tries - 1))
+		[ "$tries" -gt 0 ] || { rm -f "$payload"; satellite_fail 'other settings are being applied'; return 1; }
+		sleep 1
+	done
+	# What one that was killed has left.
 	uci -q revert tr3600_mesh
-	case "$(mesh_state)" in joining|satellite) ;; *) satellite_fail 'this router is not in a mesh'; return 1 ;; esac
-	mkdir -p "$MESH_RUN" && ( umask 077; cat > "$payload" ) && satellite_take
-	status=$?
+	case "$(mesh_state)" in
+		joining|satellite) satellite_take; status=$? ;;
+		*) satellite_fail 'this router is not in a mesh'; status=1 ;;
+	esac
 	rm -f "$payload" "$keys" "$shadow"
 	return $status
 }
 
 # The work of satellite_apply, with its names of files.
 satellite_take() {
-	local LC_ALL=C line key value seen= hash ip radio2 radio5 band2 band5 changed='usteer system network wireless tr3600_mesh' config
+	local LC_ALL=C line key value seen= hash ip radio2 radio5 band2 band5 changed='usteer system network wireless' config
 	local version main_id main_name main_pubkey hostname root_hash country backhaul_ssid backhaul_key
 	local ssid2 encryption2 key2 hidden2 ssid5 encryption5 key5 hidden5
 	while IFS= read -r line; do
@@ -246,13 +276,11 @@ satellite_take() {
 	ip=${SSH_CLIENT%% *}
 	case "$ip" in ''|*[!0-9.]*) ip=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@.data.dhcpserver') ;; esac
 
-	if [ "$(mesh_state)" = satellite ] && [ "$(uci -q get tr3600_mesh.link.applied)" = "$hash" ]; then
+	if [ "$(mesh_state)" = satellite ] && [ "$(mesh_saved link.applied)" = "$hash" ]; then
 		if [ -n "$ip" ] && [ "$(uci -q get tr3600_mesh.link.main_ip)" != "$ip" ]; then
 			uci -q set "tr3600_mesh.link.main_ip=$ip" && uci -q commit tr3600_mesh || satellite_revert tr3600_mesh
 		fi
 		echo "ok $hash"
-		# The last time it was saved, but the power or the session went away before the reload.
-		[ ! -e "$MESH_RUN/reload" ] || satellite_reload
 		return 0
 	fi
 
@@ -271,23 +299,25 @@ satellite_take() {
 		satellite_set "wireless.$radio5" country "$country" &&
 		satellite_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
 		satellite_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
-		satellite_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 &&
-		uci -q set tr3600_mesh.link=link &&
-		satellite_set tr3600_mesh.link main_id "$main_id" main_name "$main_name" main_ip "$ip" applied "$hash" &&
-		satellite_set tr3600_mesh.node state satellite joining_since '' &&
-		: > "$MESH_RUN/reload" || { satellite_revert $changed; return 1; }
+		satellite_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 ||
+		{ satellite_revert $changed; return 1; }
 	# The key before the password, as without either the main router could not come back.
-	# The state last: until then a satellite in the making still resets itself, and the
-	# main router sends the settings again.
 	mv "$keys" /etc/dropbear/authorized_keys && mv "$shadow" /etc/shadow || { satellite_revert $changed; return 1; }
+	# uci writes its files through to the flash. These must not be older than those.
+	sync
 	for config in $changed; do
 		uci -q commit "$config" || { satellite_revert $changed; return 1; }
 	done
+	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer enable
+	# The state and the hash last, and only when all the rest is saved: until then a
+	# satellite in the making still resets itself, and the main router sends the settings
+	# again. The note before them, so that there is no moment in which they lack it.
+	: > "$MESH_RUN/reload" && uci -q set tr3600_mesh.link=link &&
+		satellite_set tr3600_mesh.link main_id "$main_id" main_name "$main_name" main_ip "$ip" applied "$hash" &&
+		satellite_set tr3600_mesh.node joining_since '' state satellite && uci -q commit tr3600_mesh ||
+		{ satellite_revert tr3600_mesh; return 1; }
 	sync
-	# If the main router is gone already, the reload is still due.
-	trap '' PIPE
 	echo "ok $hash"
-	satellite_reload
 	return 0
 }
 
@@ -298,9 +328,13 @@ satellite_number() {
 	echo "${number:-null}"
 }
 
-# What the main router shows about this one, as JSON.
+# What the main router shows about this one, as JSON. "applied" is empty while
+# saved settings are not in effect yet.
 satellite_report() {
-	local section ifname last= clients=0 count band backhaul=wired link=
+	local section ifname last= clients=0 count band backhaul=wired link= applied
+	# In this order: the note is there before the hash is saved.
+	applied=$(mesh_saved link.applied)
+	! satellite_pending || applied=
 	for band in 2g 5g; do
 		section=$(mesh_fronthaul "$band") && ifname=$(mesh_ifname "$section") || continue
 		[ "$ifname" != "$last" ] || continue
@@ -315,7 +349,7 @@ satellite_report() {
 		[ "$(cat "/sys/class/net/$ifname/brport/state" 2>/dev/null)" != 3 ] || backhaul=wireless
 	fi
 	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s}\n' \
-		"$(uci -q get tr3600_mesh.node.bssid | tr -d ':')" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$(uci -q get tr3600_mesh.link.applied)" "$backhaul" \
+		"$(uci -q get tr3600_mesh.node.bssid | tr -d ':')" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$applied" "$backhaul" \
 		"$(printf '%s\n' "$link" | satellite_number signal)" "$(printf '%s\n' "$link" | satellite_number 'rx bitrate')" \
 		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients"
 }

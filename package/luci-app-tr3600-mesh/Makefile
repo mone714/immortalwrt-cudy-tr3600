@@ -24,6 +24,7 @@ endef
 
 define Package/luci-app-tr3600-mesh/install
 	$(CP) ./files/* $(1)/
+	$(LN) /etc/config/tr3600_mesh $(1)/usr/lib/tr3600-mesh/saved
 	find $(1) -type f \( -path '*/usr/libexec/*' -o -path '*/etc/init.d/*' -o -path '*/etc/uci-defaults/*' \) -exec chmod 0755 {} +
 endef
 

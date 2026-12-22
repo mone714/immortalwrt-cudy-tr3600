@@ -3,6 +3,7 @@
 The scan program needs the ucode interpreter; set UCODE to a command if it is not in PATH.
 """
 import atexit
+import fcntl
 import hashlib
 import json
 import os
@@ -58,7 +59,8 @@ sub string {
 # Holds {"config.section": type, "config.section.option": text or list}, once as committed and once with later changes.
 FAKE_UCI = FAKE_PERL + r'''
 my (%flags, %store);
-$flags{+shift} = 1 while @ARGV and $ARGV[0] =~ /^-/;
+my $folder;
+while (@ARGV and $ARGV[0] =~ /^-/) { my $flag = shift @ARGV; $flag eq '-c' ? $folder = shift @ARGV : $flags{$flag}++ }
 
 # The JSON that Python writes. Each store is a list of the names in their order and a hash of the values.
 sub value {
@@ -82,6 +84,12 @@ until (token('\}')) {
 	token(':'); token('\{');
 	until (token('\}')) { my $key = string(); token(':'); put($store{$which}, $key, value()); token(',') }
 	token(',');
+}
+# The link to the file of tr3600_mesh, under a name that has no staged changes.
+if (defined $folder) {
+	die "unexpected folder $folder\n" if $folder ne "$root/usr/lib/tr3600-mesh" or $ARGV[0] ne 'get';
+	$ARGV[1] =~ s/^saved\./tr3600_mesh./ or die "unexpected $ARGV[1]\n";
+	$store{now} = $store{saved};
 }
 my $data = $store{now};
 my $values = $data->[1];
@@ -115,6 +123,14 @@ if (-e "$root/kill-at" and $command !~ /^(?:get|show)$/) {
 	close $output;
 	if (!$left) { load('main'); kill 'KILL', $text + 0; exit 1 }
 }
+# Or it wants to know what each change would have found.
+if (-d "$root/moments" and $command !~ /^(?:get|show)$/) {
+	my @moments = glob("$root/moments/*");
+	open(my $output, '>', sprintf('%s/moments/%03d', $root, scalar @moments)) or die;
+	load('uci.json');
+	print $output $text;
+	close $output;
+}
 my ($name, $equals, $value) = ($ARGV[0] // '') =~ /^([^=]*)(=?)(.*)\z/s;
 my $key = resolve($name);
 if ($command eq 'get') {
@@ -141,7 +157,10 @@ if ($command eq 'get') {
 	fail('Entry not found') unless exists $values->{$key};
 	drop($data, below($data, $key));
 } elsif ($command eq 'commit' or $command eq 'revert') {
-	fail('I/O error') if $command eq 'commit' and -e "$root/commit-fails";
+	if ($command eq 'commit' and -e "$root/commit-fails") {
+		load('commit-fails');
+		fail('I/O error') if $text eq '' or $text eq $name;
+	}
 	my ($from, $to) = $command eq 'commit' ? ('now', 'saved') : ('saved', 'now');
 	my $mine = sub { $name eq '' or index($_, "$name.") == 0 };
 	drop($store{$to}, grep { $mine->() } @{$store{$to}[0]});
@@ -174,6 +193,13 @@ until (token('\}')) {
 }
 print STDERR "Command failed: Not found\n";
 exit 4;
+'''
+# Only for a host without flock, which macOS is.
+FAKE_FLOCK = FAKE_PERL + r'''
+use Fcntl ':flock';
+die "the fake flock does not know these arguments\n" if "@ARGV" ne '-n 9';
+open(my $file, '>&=', 9) or die;
+exit !flock($file, LOCK_EX | LOCK_NB);
 '''
 # Only for a host without hexdump. The scripts use one format.
 FAKE_HEXDUMP = FAKE_PYTHON + r'''
@@ -291,6 +317,8 @@ class MeshShell(unittest.TestCase):
             self.write(f'bin/{name}', program, 0o755)
         if not shutil.which('hexdump'):
             self.write('bin/hexdump', FAKE_HEXDUMP, 0o755)
+        if not shutil.which('flock'):
+            self.write('bin/flock', FAKE_FLOCK, 0o755)
         for name in ('iw', 'dbclient', 'logger', 'wifi', 'reboot', 'firstboot', 'reload_config', 'sync', 'sleep'):
             self.tool(name)
 
@@ -374,7 +402,7 @@ class Package(MeshShell):
             self.assertIn('usage: ', result.stderr)
 
     def test_daemon_without_its_library_or_a_known_state_fails(self):
-        for state in (None, 'satellite', 'nonsense'):
+        for state in (None, 'nonsense'):
             with self.subTest(state=state):
                 self.configure({'tr3600_mesh.node': 'node', **({'tr3600_mesh.node.state': state} if state else {})})
                 result = self.run_mesh('daemon')
@@ -384,6 +412,11 @@ class Package(MeshShell):
         result = self.run_mesh('daemon')
         self.assertEqual((result.returncode, result.stdout), (1, ''))
         self.assertRegex(result.stderr, r'^tr3600-mesh: .*common\.sh.*\n$')
+
+    def test_saved_settings_have_their_link(self):
+        # Without it no state is known.
+        self.assertIn('\t$(LN) /etc/config/tr3600_mesh $(1)/usr/lib/tr3600-mesh/saved\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
+        self.assertIn('uci -q -c /usr/lib/tr3600-mesh get "saved.', (FILES / 'usr/lib/tr3600-mesh/common.sh').read_text(encoding='utf-8'))
 
     def test_settings_survive_an_upgrade(self):
         self.assertIn('/etc/config/tr3600_mesh\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
@@ -703,7 +736,7 @@ class FreshState(MeshShell):
                  'procd_add_reload_trigger() { echo "$*"; }\n' f'. "{init}"\n'
         satellite = {'tr3600_mesh.020000000001': 'satellite'}
         for state, more, expected in (('fresh', {}, ['daemon']), ('standalone', {}, []), ('standalone', satellite, ['daemon', 'radar']),
-                                      ('joining', {}, ['daemon']), ('satellite', {}, []), (None, {}, [])):
+                                      ('joining', {}, ['daemon']), ('satellite', {}, ['daemon']), (None, {}, [])):
             with self.subTest(state=state, more=more):
                 settings = {**self.NODE, **more, **({'tr3600_mesh.node.state': state} if state else {})}
                 self.write('uci.json', json.dumps({'saved': settings, 'now': settings}))
@@ -779,7 +812,6 @@ class Satellite(MeshShell):
         self.write('epoch', '1700000000\n')
         self.tool('date', 'cat "$MESH_ROOT/epoch"')
         self.tool('sleep', SLEEP)
-        self.tool('setsid', 'exec "$@"')
         (self.root / 'bin/python').mkdir()
         (self.root / 'bin/ubus').rename(self.root / 'bin/python/ubus')
         self.write('bin/ubus', LISTEN, 0o755)
@@ -868,19 +900,22 @@ class Satellite(MeshShell):
         return ''.join(f'{key}={value}\n' for key, value in {**values, **changes}.items() if value is not None)
 
     def apply(self, payload):
-        """Send settings, and wait for the reload that follows the answer."""
+        """Send settings, and do the reload that the daemon does later."""
         result = self.run_mesh('apply', stdin=payload)
-        deadline = time.time() + 20
-        while result.returncode == 0 and (self.root / 'var/run/tr3600-mesh/reload').exists() and time.time() < deadline:
-            time.sleep(0.02)
+        if result.returncode == 0:
+            reloaded = self.functions('satellite_reload')
+            self.assertEqual((reloaded.returncode, reloaded.stdout, reloaded.stderr), (0, '', ''))
         return result
+
+    def pending(self):
+        return sorted(path.name for path in (self.root / 'var/run/tr3600-mesh').glob('reload*'))
 
     # The invitation
 
     def loop(self):
         """Run the loop of a fresh router for some rounds; the invitations it accepts."""
         self.hook('[ $now -lt 1300 ] || echo "root:x:1::::::" > "$MESH_ROOT/etc/shadow"')
-        result = self.functions('fresh_loop', replaced='fresh_join() { echo "$1 $2"; uci set tr3600_mesh.node.state=joining; }')
+        result = self.functions('fresh_loop', replaced='fresh_join() { echo "$1 $2"; uci set tr3600_mesh.node.state=joining; uci commit tr3600_mesh; }')
         self.assertEqual((result.returncode, result.stderr), (0, ''))
         return result.stdout.splitlines()
 
@@ -898,8 +933,9 @@ class Satellite(MeshShell):
         self.write('calls', '')
         for state in ('standalone', 'satellite'):
             self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
+            self.hook('uci set tr3600_mesh.node.state=x; uci commit tr3600_mesh')
             self.run_mesh('daemon')
-            self.assertEqual((self.state(), self.calls('tr3600-mesh-scan')), (state, []))
+            self.assertEqual(self.calls('tr3600-mesh-scan'), [])
 
     def test_an_invitation_must_be_exact(self):
         bad = [f'1;invite;{self.OWN};{rest}' for rest in ('', self.TOKEN, f'{self.TOKEN};', '0a1b2c3;CN', '0a1b2c3d4;CN', '0A1B2C3D;CN', '0a1b2c3g;CN', ';CN',
@@ -1191,13 +1227,82 @@ class Satellite(MeshShell):
         for name in ('etc/shadow', 'etc/dropbear/authorized_keys'):
             self.assertEqual((self.root / name).stat().st_mode & 0o777, 0o600)
         self.assertEqual(len(list((self.root / 'etc').glob('shadow*')) + list((self.root / 'etc/dropbear').iterdir())), 2)
-        deadline = time.time() + 20
-        while (self.root / 'var/run/tr3600-mesh/reload').exists() and time.time() < deadline:
-            time.sleep(0.02)
-        # After the answer, apart from the session, and not at once.
-        names = [call[0] for call in self.calls()]
-        self.assertEqual(names[names.index('setsid'):], ['setsid', 'sleep', 'usteer', 'usteer', 'reload_config'])
-        self.assertEqual([call[1] for call in self.calls('usteer')], ['enable', 'start'])
+        # In use after a restart too, and nothing is reloaded by a process of the session.
+        self.assertEqual((self.calls('usteer'), self.calls('reload_config'), self.pending()), ([['usteer', 'enable']], [], ['reload']))
+        names = [' '.join(call) for call in self.calls()]
+        self.assertLess(names.index('sync'), next(n for n, name in enumerate(names) if ' commit ' in name))
+        self.assertEqual([name.split()[-1] for name in names if ' commit ' in name], ['usteer', 'system', 'network', 'wireless', 'tr3600_mesh'])
+        self.assertLess(names.index('usteer enable'), names.index('uci -q commit tr3600_mesh'))
+
+    def test_the_daemon_reloads_what_apply_saved(self):
+        self.write('etc/init.d/usteer', FAKE_SHELL, 0o755)
+        self.joining()
+        payload = self.payload()
+        applied = hashlib.md5(payload.encode()).hexdigest()
+        self.assertEqual(self.run_mesh('apply', stdin=payload).returncode, 0)
+        self.assertEqual(self.report()['applied'], '')
+        # The first daemon is killed during the reload.
+        self.write('calls', '')
+        self.tool('reload_config', 'kill -9 $PPID')
+        self.assertEqual(self.run_mesh('daemon').returncode, -9)
+        self.assertEqual((self.pending(), self.report()['applied']), (['reloading'], ''))
+        self.write('calls', '')
+        self.tool('reload_config')
+        self.hook('[ $1 != 5 ] || [ $now -lt 1400 ] || { uci set tr3600_mesh.node.state=x; uci commit tr3600_mesh; }')
+        result = self.run_mesh('daemon')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        # Once, after a pause for the answer, and usteer last.
+        self.assertEqual([call for call in self.calls() if call[0] in ('reload_config', 'usteer', 'sleep')][:4], [['sleep', '2'], ['reload_config'], ['usteer', 'start'], ['sleep', '5']])
+        self.assertEqual((len(self.calls('reload_config')), len(self.calls('usteer'))), (1, 1))
+        self.assertEqual((self.pending(), self.report()['applied']), ([], applied))
+
+    def test_one_apply_at_a_time(self):
+        self.joining()
+        before = self.settings()
+        path = self.root / 'var/run/tr3600-mesh/lock'
+        self.write('var/run/tr3600-mesh/lock', '')
+        with path.open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_mesh('apply', stdin=self.payload())
+            self.assertEqual((result.returncode, result.stdout, self.settings()), (1, '', before))
+            self.assertIn('other settings', result.stderr)
+            self.assertEqual(self.calls('uci'), [])
+            # The daemon leaves a note alone while it may not be complete.
+            self.note('reload', '')
+            self.assertEqual(self.functions('satellite_reload').returncode, 0)
+            self.assertEqual((self.calls('reload_config'), self.pending()), ([], ['reload']))
+            (self.root / 'var/run/tr3600-mesh/reload').unlink()
+        self.assertEqual(self.run_mesh('apply', stdin=self.payload()).returncode, 0)
+        self.assertEqual(sorted(path.name for path in path.parent.iterdir()), ['lock', 'reload'])
+        with path.open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_the_time_limit_holds_wherever_apply_is_killed(self):
+        self.joining()
+        self.note('deadline', '1000')
+        (self.root / 'moments').mkdir()
+        self.assertEqual(self.run_mesh('apply', stdin=self.payload()).returncode, 0)
+        moments = sorted((self.root / 'moments').iterdir())
+        self.assertGreater(len(moments), 35)
+        (self.root / 'moments').rename(self.root / 'before')
+        # A kill right before a change leaves what that change would have found.
+        self.write('calls', '')
+        result = self.functions('for moment in "$MESH_ROOT"/before/*; do cp "$moment" "$MESH_ROOT/uci.json"; echo 1000 > "$MESH_RUN/deadline"; fresh_continue 2>/dev/null; done')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(len(self.calls('firstboot')), len(moments))
+        self.assertEqual(len(self.calls('reboot')), len(moments))
+        # And really: before the commit of the state, with the whole daemon.
+        self.replace(self.ROUTER)
+        self.joining()
+        self.write('calls', '')
+        self.write('kill-at', str(len(moments)))
+        code = f'echo $$ > "$MESH_ROOT/main"\n. "{self.root}/usr/libexec/tr3600-mesh"'
+        self.assertEqual(self.execute('-c', code, 'sh', 'apply', stdin=self.payload()).returncode, -9)
+        (self.root / 'kill-at').unlink()
+        self.assertEqual(self.execute('-c', 'uci get tr3600_mesh.node.state').stdout, 'satellite\n')
+        self.assertEqual(self.state(), 'joining')
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual(self.resets(), [['firstboot', '-y'], ['reboot']])
 
     def test_apply_keeps_odd_values(self):
         names = ('tr3600_mesh.link.main_name', 'wireless.default_radio0.ssid', 'wireless.default_radio1.ssid', 'wireless.default_radio0.key', 'wireless.default_radio1.key')
@@ -1238,7 +1343,7 @@ class Satellite(MeshShell):
         self.assertEqual((self.settings(), (self.root / 'etc/shadow').read_text()), before)
         self.assertEqual([call for call in self.calls('uci') if 'set' in call or 'commit' in call], [])
         self.assertFalse((self.root / 'etc/dropbear/authorized_keys').exists())
-        self.assertEqual(self.calls('setsid') + self.calls('reload_config') + self.calls('wifi'), [])
+        self.assertEqual(self.calls('reload_config') + self.calls('wifi'), [])
 
     def test_apply_rejects_bad_payloads(self):
         self.joining()
@@ -1272,8 +1377,22 @@ class Satellite(MeshShell):
         result = self.run_mesh('apply', stdin=self.payload())
         self.assertEqual((result.returncode != 0, result.stdout, self.settings()), (True, '', before))
         self.assertEqual(self.run_common('mesh_state').stdout, 'joining\n')
+        # Some are saved before one fails, and the key and the password are replaced already.
+        for config in ('system', 'wireless', 'tr3600_mesh'):
+            with self.subTest(config=config):
+                self.write('commit-fails', config)
+                self.write('calls', '')
+                result = self.run_mesh('apply', stdin=self.payload())
+                self.assertEqual((result.returncode != 0, result.stdout, self.state()), (True, '', 'joining'))
+                self.assertEqual(self.option('usteer.cfg01.network'), 'lan')
+                store = json.loads((self.root / 'uci.json').read_text(encoding='utf-8'))
+                self.assertEqual(store['now'], store['saved'])
+                self.note('deadline', '1000')
+                self.functions('fresh_continue')
+                self.assertEqual(len(self.resets()), 2)
         (self.root / 'commit-fails').unlink()
         self.assertEqual(self.apply(self.payload()).returncode, 0)
+        self.assertEqual((self.state(), len(self.calls('reload_config'))), ('satellite', 1))
 
     def test_apply_twice_reloads_nothing(self):
         self.joining()
@@ -1283,16 +1402,11 @@ class Satellite(MeshShell):
         self.write('calls', '')
         second = self.apply(self.payload())
         self.assertEqual((second.returncode, second.stdout), (0, first.stdout))
-        self.assertEqual(self.calls('setsid') + self.calls('reload_config') + self.calls('wifi') + self.calls('usteer'), [])
+        self.assertEqual(self.calls('reload_config') + self.calls('wifi') + self.calls('usteer'), [])
         self.assertEqual([call for call in self.calls('uci') if 'commit' in call], [])
         self.assertEqual(self.settings(), before)
         self.assertEqual(self.apply(self.payload(fh_5g_key='another one')).returncode, 0)
         self.assertEqual((len(self.calls('reload_config')), self.option('wireless.default_radio1.key')), (1, 'another one'))
-        # Saved, but the reload did not take place.
-        self.write('calls', '')
-        self.note('reload', '')
-        self.assertEqual(self.apply(self.payload(fh_5g_key='another one')).returncode, 0)
-        self.assertEqual(len(self.calls('reload_config')), 1)
 
     # Reporting and leaving
 

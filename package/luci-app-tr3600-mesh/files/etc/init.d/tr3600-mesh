@@ -15,7 +15,7 @@ start_service() {
 	. /usr/lib/tr3600-mesh/common.sh
 	# Without an instance procd stops the one that runs.
 	case "$(mesh_state)" in
-		fresh|joining) mesh_instance daemon ;;
+		fresh|joining|satellite) mesh_instance daemon ;;
 		standalone)
 			mesh_has_satellites || return 0
 			mesh_instance daemon

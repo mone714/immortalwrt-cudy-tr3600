@@ -31,6 +31,7 @@ case "$command" in
 		case "$state" in
 			fresh) fresh_loop ;;
 			joining) fresh_continue ;;
+			satellite) satellite_loop ;;
 			standalone) main_loop ;;
 			*) fail "no daemon for the state '$state'" ;;
 		esac ;;
