@@ -721,6 +721,23 @@ main_show() {
 	printf '{"id":"%s","name":%s,"ip":"%s","online":%s,"age":%s,%s' "$1" "$(main_quote "${name:-$1}")" "$ip" "$online" "$age" "$rest"
 }
 
+# What to do about satellites that have not answered for a quarter of an hour. One may be
+# away for good if this router now uses a channel that the country it had does not allow.
+main_missing() {
+	local id line since now names=
+	now=$(fresh_uptime)
+	for id in $(mesh_satellites); do
+		# Without a report since the start of this router, that counts.
+		line=$(cat "$MESH_RUN/$id.json" 2>/dev/null)
+		since=${line%%,*}
+		since=${since#*:}
+		[ $((now - ${since:-0})) -ge 900 ] || continue
+		line=$(mesh_saved "$id.name")
+		names="$names${names:+、}${line:-$id}"
+	done
+	[ -z "$names" ] || echo "$names 长时间离线。请确认它已通电；若主路由改过国家代码或信道，请用网线把它接到主路由，它会自动取得新设置"
+}
+
 # For the page, which asks all the time. A satellite tells who its main router is and
 # how it is connected. "age" is the number of seconds since a satellite answered.
 main_status() {
@@ -734,7 +751,13 @@ main_status() {
 			message=$(main_unstaged 2>&1)
 		else
 			eligible=true
-			[ "$role" != main ] || ! main_staged system || message=$MAIN_PAUSED
+			if [ "$role" != main ]; then
+				:
+			elif main_staged system; then
+				message=$MAIN_PAUSED
+			else
+				message=$(main_missing)
+			fi
 		fi
 		! type dfs_status >/dev/null 2>&1 || dfs=$(dfs_status)
 	elif [ "$role" = satellite ]; then

@@ -1534,31 +1534,33 @@ class Satellite(MeshShell):
 
     # Finding the main router again
 
-    def lost(self, minutes, contact='', connected=False, code=''):
+    def watch(self, minutes, connected='true', code=''):
         """The daemon for some minutes, in which the main router does not answer a ping. What it did, with the minute."""
         self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}, 'network.interface renew': None})
-        self.tool('iw', 'case "$*" in *link) echo "%s" ;; dev) echo "channel 6 (2437 MHz)" ;; esac' % ('Connected to x' if connected else 'Not connected.'))
+        self.tool('iw', 'case "$*" in *link) cat "$MESH_ROOT/link" ;; esac')
         self.tool('ping', '[ -e "$MESH_ROOT/there" ]')
         self.tool('ifup')
         self.write('calls', '')
         # A minute of the daemon without its pauses.
-        result = self.functions(f"""lost=0 world=0 minute=0 up=5000
+        result = self.functions(f"""silent=0 minute=0 up=5000
             fresh_uptime() {{ echo $((up + minute * 60)); }}
             while [ "$minute" -lt {minutes} ]; do
                 minute=$((minute + 1))
                 printf '%s\\037' minute "$minute" "$(printf '\\036')" >> "$MESH_ROOT/calls"
-                {contact}
+                if {connected}; then echo 'Connected to x'; else echo 'Not connected.'; fi > "$MESH_ROOT/link"
                 {code}
-                satellite_search
-                [ "$world" -eq 0 ] || iw reg set 00
+                satellite_reload
+                satellite_address
             done""")
         self.assertEqual((result.returncode, result.stderr), (0, ''))
         done, minute = [], 0
         for call in self.calls():
             if call[0] == 'minute':
                 minute = int(call[1])
-            elif call[:3] == ['iw', 'reg', 'set'] or 'renew' in call or call[0] in ('wifi', 'ifup', 'reload_config', 'batch') or 'commit' in call or 'set' in call or 'delete' in call:
-                done.append((minute, 'renew' if 'renew' in call else ' '.join(call)))
+            elif 'renew' in call:
+                done.append((minute, 'renew'))
+            elif 'reg' in call or call[0] in ('wifi', 'ifup', 'reload_config', 'batch') or call[0] == 'uci' and {'set', 'delete', 'commit'} & set(call):
+                done.append((minute, ' '.join(call)))
         return done
 
     def satellite(self):
@@ -1568,16 +1570,14 @@ class Satellite(MeshShell):
 
     def test_a_long_outage_disturbs_nobody(self):
         saved = self.satellite()
-        done = self.lost(190)
-        # Neither Wi-Fi nor the bridge restarts, and no settings change.
-        self.assertEqual({what for _, what in done}, {'renew', 'iw reg set 00', 'iw reg set CN'})
+        # The main router is back at the end, and answers a little later than its Wi-Fi.
+        self.assertEqual(self.watch(190, connected='[ "$minute" -gt 180 ]', code='[ "$minute" -lt 183 ] || : > "$MESH_ROOT/there"'), [])
         self.assertEqual(self.settings(), saved)
-        self.assertEqual([minute for minute, what in done if what == 'renew'], [5, 15, 60, 120, 180])
-        # For a few minutes each time, the client may listen on all channels.
-        self.assertEqual([minute for minute, what in done if what == 'iw reg set 00'][:12], [5, 6, 7, 8, 15, 16, 17, 18, 60, 61, 62, 63])
-        self.assertEqual([minute for minute, what in done if what == 'iw reg set CN'][:3], [9, 19, 64])
-        # With a connection it can only be the address.
-        self.assertEqual(self.lost(20, connected=True), [(5, 'renew'), (15, 'renew')])
+
+    def test_a_main_router_with_another_address_is_found(self):
+        self.satellite()
+        self.assertEqual(self.watch(7), [(3, 'renew'), (6, 'renew')])
+        self.assertEqual(self.calls('ping')[0], ['ping', '-c', '1', '-W', '2', '192.0.2.1'])
 
     def test_a_main_router_that_blocks_ping_is_there(self):
         saved = self.satellite()
@@ -1586,45 +1586,23 @@ class Satellite(MeshShell):
         for command, minutes in (('satellite_report', 65), ('satellite_apply', 7)):
             with self.subTest(command=command):
                 # Every second minute, as one may get lost.
-                self.assertEqual(self.lost(minutes, contact=f'[ $((minute % 2)) -eq 0 ] || {command} </dev/null >/dev/null 2>&1'), [])
-                self.assertEqual(self.calls('ping'), [])
-                self.assertEqual(self.settings(), saved)
+                self.assertEqual(self.watch(minutes, code=f'[ $((minute % 2)) -eq 0 ] || {command} </dev/null >/dev/null 2>&1'), [])
+                self.assertEqual((self.calls('ping'), self.settings()), ([], saved))
         # Somebody who runs it here is not the main router.
         os.environ.pop('SSH_CLIENT')
         (self.root / 'var/run/tr3600-mesh/contact').unlink()
-        self.assertEqual(self.lost(5, contact='satellite_report >/dev/null', connected=True), [(5, 'renew')])
-        # One that answers is there, too.
-        self.write('there', '')
-        self.assertEqual(self.lost(30), [])
+        self.assertEqual(self.watch(3, code='satellite_report >/dev/null'), [(3, 'renew')])
 
-    def test_the_search_ends_when_the_main_router_is_back(self):
-        self.satellite()
-        # It has another country now, and sends it.
-        done = self.lost(30, code='[ "$minute" -lt 6 ] || echo "$((up + minute * 60))" > "$MESH_RUN/contact"; '
-                                  '[ "$minute" -ne 6 ] || { uci set wireless.radio1.country=DE; uci commit wireless; }')
-        self.assertEqual([item for item in done if item[1].startswith('iw') or item[1] == 'renew'], [(5, 'renew'), (5, 'iw reg set 00'), (6, 'iw reg set DE')])
-        (self.root / 'var/run/tr3600-mesh/contact').unlink()
-        # If only a ping comes through, it waits for the settings as long as it would have searched.
-        self.assertEqual([item for item in self.lost(30, code='[ "$minute" -lt 6 ] || : > "$MESH_ROOT/there"') if item[1].startswith('iw')],
-                         [(5, 'iw reg set 00'), (6, 'iw reg set 00'), (7, 'iw reg set 00'), (8, 'iw reg set 00'), (9, 'iw reg set DE')])
-
-    def test_the_search_spares_access_points_that_need_the_country(self):
-        self.satellite()
-        code = """iw() { case "$*" in dev) echo "channel 13 (2472 MHz)" ;; *) command iw "$@" ;; esac; }"""
-        self.assertEqual(self.lost(20, code=code), [(5, 'renew'), (15, 'renew')])
-
-    def test_the_daemon_searches_once_a_minute(self):
+    def test_the_daemon_looks_once_a_minute(self):
         self.satellite()
         self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}})
+        self.tool('iw', 'echo "Connected to x"')
         self.tool('ping')
         self.write('proc/uptime', '1000.25 9.00\n')
-        # What a daemon that was killed during a search has left.
-        self.note('world', '')
         # Each pause of 5 seconds counts as 100 here.
         self.hook('[ $now -lt 3450 ] || { uci set tr3600_mesh.node.state=x; uci commit tr3600_mesh; }')
         self.assertEqual(self.run_mesh('daemon').returncode, 0)
         self.assertEqual(self.calls('ping'), [['ping', '-c', '1', '-W', '2', '192.0.2.1']] * 2)
-        self.assertEqual(self.calls('iw', 'reg'), [['iw', 'reg', 'set', 'CN']])
 
     # Reporting and leaving
 
@@ -2464,6 +2442,18 @@ class Manage(MainRouter):
         # Without a daemon nobody knows.
         self.after(200)
         self.assertEqual((self.shown()['online'], self.shown()['age']), (False, 230))
+
+    def test_status_tells_what_to_do_about_a_missing_satellite(self):
+        self.write('proc/uptime', '100.25 9.00\n')
+        self.in_step()
+        self.configure(self.OTHER)
+        self.after(890)
+        # One has answered a while ago, the other never since the start.
+        self.assertNotIn(self.NAME, self.status()['message'])
+        self.assertRegex(self.status()['message'], '^cudy-tr3600-0abd 长时间离线.*网线')
+        self.after(100)
+        self.assertRegex(self.status()['message'], f'^{self.NAME}、cudy-tr3600-0abd 长时间离线')
+        self.assertTrue(self.status()['eligible'])
 
     def test_reports_are_not_trusted(self):
         self.satellite(hostname='a","online":true,"x":"', signal='-48"', rx_rate='1e9', tx_rate='007', clients={'a': 1}, model='<b>')

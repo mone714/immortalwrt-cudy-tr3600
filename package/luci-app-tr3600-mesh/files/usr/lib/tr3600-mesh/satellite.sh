@@ -161,13 +161,11 @@ satellite_reload() {
 # whatever happens, while everything that began in an SSH session, setsid or not, is
 # killed with the cgroup of dropbear when that stops, as it does when the LAN goes down.
 satellite_loop() {
-	local round=0 lost=0 world=0
+	local round=0 silent=0
 	while [ "$(mesh_state)" = satellite ]; do
 		satellite_reload
 		round=$((round + 1))
-		[ $((round % 12)) -ne 0 ] || satellite_search
-		# hostapd sets the saved country again when the backhaul comes back.
-		[ "$world" -eq 0 ] || iw reg set 00 2>/dev/null
+		[ $((round % 12)) -ne 0 ] || satellite_address
 		sleep 5
 	done
 }
@@ -175,51 +173,26 @@ satellite_loop() {
 # The main router was here: it asks every minute, and only it has the key for that.
 satellite_contact() { [ -z "$SSH_CLIENT" ] || fresh_note contact "$(fresh_uptime)"; }
 
-# Once a minute: is the main router still there? It may just be off or not answer a ping,
-# so nothing here may disturb the devices that use this router: no reload of Wi-Fi, and
-# the bridge stays up. After about 5, 15 and 60 minutes, then once an hour, do what helps
-# if its settings changed while this one could not get them.
-# Uses the variables lost and world of satellite_loop.
-satellite_search() {
+# Once a minute: has the main router got another address in the LAN? The bridge stays up
+# when the backhaul comes back, so the old lease would be kept for hours. The sign is a
+# connected backhaul with nobody at the old address for three minutes. While the main
+# router is off there is no connection, and this one keeps its address.
+# Uses the variable silent of satellite_loop.
+satellite_address() {
 	local contact server ifname
-	[ "$world" -eq 0 ] || world=$((world - 1))
 	contact=$(cat "$MESH_RUN/contact" 2>/dev/null)
-	server=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@.data.dhcpserver')
-	if [ -n "$contact" ] && [ $(($(fresh_uptime) - contact)) -lt 180 ]; then
-		lost=0
-		world=0
-	elif [ -n "$server" ] && ping -c 1 -W 2 "$server" >/dev/null 2>&1; then
-		lost=0
-	else
-		lost=$((lost + 1))
-		if [ "$lost" -eq 5 ] || [ "$lost" -eq 15 ] || [ $((lost % 60)) -eq 0 ]; then
-			# It may have another address now. If the old one does not answer, udhcpc drops the
-			# lease within a minute and asks anybody. Without a lease it does so all the time.
-			[ -z "$server" ] || ubus call network.interface renew '{"interface":"lan"}' >/dev/null 2>&1
-			ifname=$(mesh_ifname mesh_bh_sta) && iw dev "$ifname" link 2>/dev/null | grep -q '^Connected' || satellite_listen
-		fi
+	if { [ -n "$contact" ] && [ $(($(fresh_uptime) - contact)) -lt 180 ]; } ||
+		! ifname=$(mesh_ifname mesh_bh_sta) || ! iw dev "$ifname" link 2>/dev/null | grep -q '^Connected' ||
+		! server=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@.data.dhcpserver') ||
+		ping -c 1 -W 2 "$server" >/dev/null 2>&1; then
+		silent=0
+		return 0
 	fi
-	[ "$world" -gt 0 ] || satellite_home
-}
-
-# The main router may use a channel now that the country here does not allow. For some
-# minutes tell the kernel that the country is unknown: then the backhaul client, which
-# searches all the time, may at least listen on all channels.
-satellite_listen() {
-	[ -n "$(uci -q get "wireless.$(mesh_radio 5g).country")" ] || return 0
-	# The kernel would stop an access point on these channels.
-	! iw dev 2>/dev/null | grep -q 'channel 1[234] ' || return 0
-	: > "$MESH_RUN/world"
-	world=4
-}
-
-# Back to the saved country, which may be a new one.
-satellite_home() {
-	local country
-	[ -e "$MESH_RUN/world" ] || return 0
-	country=$(uci -q get "wireless.$(mesh_radio 5g).country")
-	[ -z "$country" ] || iw reg set "$country" 2>/dev/null
-	rm -f "$MESH_RUN/world"
+	silent=$((silent + 1))
+	# If the old server does not answer, udhcpc drops the lease and asks anybody. The bridge
+	# stays up, unlike with ifup. If it does answer, nothing changes.
+	[ $((silent % 3)) -ne 0 ] || ubus call network.interface renew '{"interface":"lan"}' >/dev/null 2>&1
+	return 0
 }
 
 # Do not claim to have the settings of the last time any more.
