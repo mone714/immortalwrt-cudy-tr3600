@@ -251,6 +251,12 @@ python3 scripts/verify.py                                  # 校验固件并整�
 
 **提交前检查**：运行 `python3 scripts/audit_source.py`，它会拦下误写进源码的令牌、邮箱等私密信息和个人路径。
 
+## 法律声明
+
+- 本固件及本仓库的内容不构成任何上网指导或建议。
+- 请遵循您所在国家或地区的法律法规使用本固件。
+- 因违规使用本固件产生的一切后果由使用者自行承担，我们不为任何违规用途负责。
+
 ## 致谢
 
 - [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) 与 [OpenWrt](https://github.com/openwrt/openwrt)
