@@ -15,6 +15,8 @@ MAIN_KEPT='设置可能没有发送完，子路由已留在列表中，稍后会
 
 MAIN_BUSY='正在添加或移除另一台路由器，请等它完成'
 
+MAIN_PAUSED='无线或系统设置里有命令行留下的未保存更改，暂不同步，请先用 uci commit 或 uci revert 处理'
+
 main_fail() {
 	echo "$1" >&2
 	return 1
@@ -42,12 +44,13 @@ main_eligible() {
 
 # Settings for the satellites
 
-# main_band <2g|5g>: the lines of the payload about the main Wi-Fi of a band.
+# main_band <2g|5g> [on]: the lines of the payload about the main Wi-Fi of a band. Without
+# "on", 2.4 GHz may be off: the satellites have it on and still need the rest.
 main_band() {
 	local label=2.4G radio section ssid encryption key= hidden
 	[ "$1" = 2g ] || label=5G
 	radio=$(mesh_radio "$1") && section=$(mesh_fronthaul "$1") || { main_fail "没有找到 $label 的主 Wi-Fi，请先添加并启用"; return 1; }
-	[ "$(main_switch "wireless.$radio.disabled")$(main_switch "wireless.$section.disabled")" = 00 ] ||
+	[ "$1$2" = 2g ] || [ "$(main_switch "wireless.$radio.disabled")$(main_switch "wireless.$section.disabled")" = 00 ] ||
 		{ main_fail "$label 的主 Wi-Fi 已关闭，请先启用"; return 1; }
 	encryption=$(uci -q get "wireless.$section.encryption")
 	encryption=${encryption:-none}
@@ -79,7 +82,7 @@ main_root_hash() { sed -n 's/^root:\([^:]*\):.*/\1/p' /etc/shadow; }
 
 # Is there anything that a satellite could not take over? Says what, and changes nothing.
 main_check() {
-	main_band 2g >/dev/null && main_band 5g >/dev/null && main_country >/dev/null && main_name >/dev/null || return 1
+	main_band 2g on >/dev/null && main_band 5g on >/dev/null && main_country >/dev/null && main_name >/dev/null || return 1
 	mesh_bridge >/dev/null || { main_fail '没有找到 LAN 的网桥，无法组网'; return 1; }
 	# The satellite would let everybody in the LAN log in as root for good.
 	[ -n "$(main_root_hash)" ] || main_fail '请先设置主路由的管理密码，再添加子路由'
@@ -627,13 +630,15 @@ main_visit_steps() {
 	# On the flash, so only if it is new.
 	[ "$(cat "$MAIN_HOME/$1.ip" 2>/dev/null)" = "$ip" ] || { echo "$ip" > "$MAIN_HOME/$1.ip.new" && mv "$MAIN_HOME/$1.ip.new" "$MAIN_HOME/$1.ip"; }
 
-	! main_staged wireless || { main_fail "$1: 无线设置里有命令行留下的未保存更改，暂不同步"; return 1; }
 	payload=$(main_payload "$1") && wanted=$(printf '%s\n' "$payload" | md5sum) && wanted=${wanted%% *} || return 1
+	! main_staged wireless system || { main_fail "$1: $MAIN_PAUSED"; return 1; }
 	applied=${report#*\"applied\":\"}
 	applied=${applied%%\"*}
 	[ "$applied" != "$wanted" ] || return 0
 	# Without a hash, either it is about to use what it has got, or it never got anything.
 	[ -n "$applied" ] || ! main_waiting "$1" "$wanted" || return 0
+	# Somebody may have saved changes while the values were read one after the other.
+	[ "$(main_payload "$1")" = "$payload" ] && ! main_staged wireless system || { main_fail "$1: 设置正在变化，稍后同步"; return 1; }
 	main_limit=30
 	answer=$(printf '%s\n' "$payload" | main_ssh "$1" '/usr/libexec/tr3600-mesh apply' 2>&1 | head -c 200 | LC_ALL=C tr -cd ' -~')
 	case "$answer" in
@@ -660,6 +665,8 @@ main_upkeep() {
 		/etc/init.d/usteer enabled || /etc/init.d/usteer enable
 		/etc/init.d/usteer running || /etc/init.d/usteer start
 	fi >/dev/null 2>&1
+	# Left by a daemon that was stopped during a visit. A connection takes half a minute at most.
+	find "$MESH_RUN" -name 'ssh.*' -mmin +5 -exec rm -rf {} + 2>/dev/null
 	uci -q get wireless.mesh_bh >/dev/null || ! mesh_saved main.backhaul_ssid >/dev/null || (
 		flock -n 9 && ! main_pairing && main_unstaged && main_form && wifi reload
 	) 9> "$MESH_RUN/pair.lock"
@@ -727,6 +734,7 @@ main_status() {
 			message=$(main_unstaged 2>&1)
 		else
 			eligible=true
+			[ "$role" != main ] || ! main_staged system || message=$MAIN_PAUSED
 		fi
 		! type dfs_status >/dev/null 2>&1 || dfs=$(dfs_status)
 	elif [ "$role" = satellite ]; then

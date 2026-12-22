@@ -1534,60 +1534,97 @@ class Satellite(MeshShell):
 
     # Finding the main router again
 
-    def search(self, rounds, connected=False):
-        """Let it look for the main router; the country that Wi-Fi was started with, each time."""
-        self.tool('iw', 'echo "Connected to x"' if connected else 'echo "Not connected."')
+    def lost(self, minutes, contact='', connected=False, code=''):
+        """The daemon for some minutes, in which the main router does not answer a ping. What it did, with the minute."""
+        self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}, 'network.interface renew': None})
+        self.tool('iw', 'case "$*" in *link) echo "%s" ;; dev) echo "channel 6 (2437 MHz)" ;; esac' % ('Connected to x' if connected else 'Not connected.'))
         self.tool('ping', '[ -e "$MESH_ROOT/there" ]')
         self.tool('ifup')
-        self.tool('wifi', 'uci -q get wireless.radio1.country >> "$MESH_ROOT/countries" || echo none >> "$MESH_ROOT/countries"')
-        (self.root / 'countries').unlink(missing_ok=True)
         self.write('calls', '')
-        result = self.functions(f'lost=0; for n in {" ".join(["x"] * rounds)}; do satellite_search; done')
+        # A minute of the daemon without its pauses.
+        result = self.functions(f"""lost=0 world=0 minute=0 up=5000
+            fresh_uptime() {{ echo $((up + minute * 60)); }}
+            while [ "$minute" -lt {minutes} ]; do
+                minute=$((minute + 1))
+                printf '%s\\037' minute "$minute" "$(printf '\\036')" >> "$MESH_ROOT/calls"
+                {contact}
+                {code}
+                satellite_search
+                [ "$world" -eq 0 ] || iw reg set 00
+            done""")
         self.assertEqual((result.returncode, result.stderr), (0, ''))
-        return (self.root / 'countries').read_text().split() if (self.root / 'countries').exists() else []
+        done, minute = [], 0
+        for call in self.calls():
+            if call[0] == 'minute':
+                minute = int(call[1])
+            elif call[:3] == ['iw', 'reg', 'set'] or 'renew' in call or call[0] in ('wifi', 'ifup', 'reload_config', 'batch') or 'commit' in call or 'set' in call or 'delete' in call:
+                done.append((minute, 'renew' if 'renew' in call else ' '.join(call)))
+        return done
 
-    def test_a_lost_main_router_is_searched(self):
-        self.joining()
-        self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}})
-        payload = self.payload()
-        self.assertEqual(self.apply(payload).returncode, 0)
-        saved = self.settings()
-        # Nothing happens while it answers, or is only away for a moment.
-        self.write('there', '')
-        self.assertEqual((self.search(12), self.calls('ifup')), ([], []))
-        (self.root / 'there').unlink()
-        self.assertEqual((self.search(4), self.calls('ifup')), ([], []))
-        # With a connection it can only be the address.
-        self.assertEqual((self.search(5, connected=True), self.calls('ifup')), ([], [['ifup', 'lan']]))
-        self.assertEqual(self.settings(), saved)
-        # Without one it may be the country, but that is not certain.
-        self.assertEqual((self.search(15), len(self.calls('ifup'))), (['none', 'CN', 'none'], 3))
-        self.assertEqual({key: value for key, value in saved.items() if key != 'tr3600_mesh.link.applied'}, self.settings())
-        # Even if nothing was changed, it has to get the settings again to leave this.
-        self.assertEqual(self.report()['applied'], '')
-        self.assertEqual(self.apply(payload).returncode, 0)
-        store = json.loads((self.root / 'uci.json').read_text(encoding='utf-8'))
-        self.assertEqual((store['now'], store['saved']), (saved, saved))
-        self.assertEqual((self.root / 'countries').read_text().split()[-1], 'CN')
-
-    def test_the_search_leaves_apply_alone(self):
+    def satellite(self):
         self.joining()
         self.assertEqual(self.apply(self.payload()).returncode, 0)
-        with (self.root / 'var/run/tr3600-mesh/lock').open('w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(self.search(5), [])
-        self.assertEqual(self.option('wireless.radio1.country'), 'CN')
+        return self.settings()
+
+    def test_a_long_outage_disturbs_nobody(self):
+        saved = self.satellite()
+        done = self.lost(190)
+        # Neither Wi-Fi nor the bridge restarts, and no settings change.
+        self.assertEqual({what for _, what in done}, {'renew', 'iw reg set 00', 'iw reg set CN'})
+        self.assertEqual(self.settings(), saved)
+        self.assertEqual([minute for minute, what in done if what == 'renew'], [5, 15, 60, 120, 180])
+        # For a few minutes each time, the client may listen on all channels.
+        self.assertEqual([minute for minute, what in done if what == 'iw reg set 00'][:12], [5, 6, 7, 8, 15, 16, 17, 18, 60, 61, 62, 63])
+        self.assertEqual([minute for minute, what in done if what == 'iw reg set CN'][:3], [9, 19, 64])
+        # With a connection it can only be the address.
+        self.assertEqual(self.lost(20, connected=True), [(5, 'renew'), (15, 'renew')])
+
+    def test_a_main_router_that_blocks_ping_is_there(self):
+        saved = self.satellite()
+        os.environ['SSH_CLIENT'] = '192.0.2.1 1 22'
+        self.addCleanup(os.environ.pop, 'SSH_CLIENT', None)
+        for command, minutes in (('satellite_report', 65), ('satellite_apply', 7)):
+            with self.subTest(command=command):
+                # Every second minute, as one may get lost.
+                self.assertEqual(self.lost(minutes, contact=f'[ $((minute % 2)) -eq 0 ] || {command} </dev/null >/dev/null 2>&1'), [])
+                self.assertEqual(self.calls('ping'), [])
+                self.assertEqual(self.settings(), saved)
+        # Somebody who runs it here is not the main router.
+        os.environ.pop('SSH_CLIENT')
+        (self.root / 'var/run/tr3600-mesh/contact').unlink()
+        self.assertEqual(self.lost(5, contact='satellite_report >/dev/null', connected=True), [(5, 'renew')])
+        # One that answers is there, too.
+        self.write('there', '')
+        self.assertEqual(self.lost(30), [])
+
+    def test_the_search_ends_when_the_main_router_is_back(self):
+        self.satellite()
+        # It has another country now, and sends it.
+        done = self.lost(30, code='[ "$minute" -lt 6 ] || echo "$((up + minute * 60))" > "$MESH_RUN/contact"; '
+                                  '[ "$minute" -ne 6 ] || { uci set wireless.radio1.country=DE; uci commit wireless; }')
+        self.assertEqual([item for item in done if item[1].startswith('iw') or item[1] == 'renew'], [(5, 'renew'), (5, 'iw reg set 00'), (6, 'iw reg set DE')])
+        (self.root / 'var/run/tr3600-mesh/contact').unlink()
+        # If only a ping comes through, it waits for the settings as long as it would have searched.
+        self.assertEqual([item for item in self.lost(30, code='[ "$minute" -lt 6 ] || : > "$MESH_ROOT/there"') if item[1].startswith('iw')],
+                         [(5, 'iw reg set 00'), (6, 'iw reg set 00'), (7, 'iw reg set 00'), (8, 'iw reg set 00'), (9, 'iw reg set DE')])
+
+    def test_the_search_spares_access_points_that_need_the_country(self):
+        self.satellite()
+        code = """iw() { case "$*" in dev) echo "channel 13 (2472 MHz)" ;; *) command iw "$@" ;; esac; }"""
+        self.assertEqual(self.lost(20, code=code), [(5, 'renew'), (15, 'renew')])
 
     def test_the_daemon_searches_once_a_minute(self):
-        self.joining()
-        self.assertEqual(self.apply(self.payload()).returncode, 0)
+        self.satellite()
         self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}})
         self.tool('ping')
         self.write('proc/uptime', '1000.25 9.00\n')
+        # What a daemon that was killed during a search has left.
+        self.note('world', '')
         # Each pause of 5 seconds counts as 100 here.
         self.hook('[ $now -lt 3450 ] || { uci set tr3600_mesh.node.state=x; uci commit tr3600_mesh; }')
         self.assertEqual(self.run_mesh('daemon').returncode, 0)
         self.assertEqual(self.calls('ping'), [['ping', '-c', '1', '-W', '2', '192.0.2.1']] * 2)
+        self.assertEqual(self.calls('iw', 'reg'), [['iw', 'reg', 'set', 'CN']])
 
     # Reporting and leaving
 
@@ -2342,9 +2379,40 @@ class Manage(MainRouter):
         self.assertIn('未保存', self.log)
         status = self.status()
         self.assertEqual((status['eligible'], '未保存' in status['message']), (False, True))
+        # The host name is sent, too.
+        self.replace(saved, {'system.cfg01e48a.hostname': 'half'})
+        self.assertEqual(self.round(), ['report'])
+        self.assertIn('未保存', self.status()['message'])
         # Those of a pairing are no reason to wait.
         self.replace({**saved, 'wireless.default_radio0.ssid': 'New'}, {'wireless.mesh_pair': 'wifi-iface', 'wireless.mesh_pair.mode': 'ap'})
         self.assertEqual(self.round(), ['report', 'apply'])
+
+    def test_settings_that_change_while_they_are_read_are_not_sent(self):
+        # The first and the second reading differ.
+        code = 'main_payload() { echo x >> "$MESH_ROOT/read"; cat "$MESH_ROOT/read"; }; main_visit "$1"'
+        result = self.main(code, self.ID)
+        self.assertEqual((result.returncode, self.asked()), (1, ['report']))
+        self.assertIn('正在变化', result.stderr)
+
+    def test_a_disabled_2g_wifi_does_not_stop_the_sync(self):
+        self.in_step()
+        self.configure({'wireless.default_radio0.disabled': '1', 'wireless.default_radio1.key': 'another one'})
+        self.assertEqual(self.round(), ['report', 'apply'])
+        sent = (self.root / f'at/{self.IP}/sent').read_text(encoding='utf-8')
+        self.assertIn('\nfh_2g_ssid=Home\nfh_2g_encryption=psk2\nfh_2g_key=password\n', sent)
+        self.assertIn('\nfh_5g_key=another one\n', sent)
+        # But adding one needs both.
+        self.assertRegex(self.status()['message'], '2.4G.*关闭')
+        self.configure({'wireless.default_radio0.disabled': '0', 'wireless.default_radio1.disabled': '1'})
+        self.assertEqual(self.round(), ['report'])
+        self.assertRegex(self.log, '5G.*关闭')
+
+    def test_leftovers_of_a_stopped_daemon_go(self):
+        for name, age in (('ssh.old', 600), ('ssh.new', 0)):
+            self.write(f'var/run/tr3600-mesh/{name}/.ssh/known_hosts', 'x')
+            os.utime(self.root / f'var/run/tr3600-mesh/{name}', (time.time() - age,) * 2)
+        self.round()
+        self.assertEqual([path.name for path in (self.root / 'var/run/tr3600-mesh').glob('ssh.*')], ['ssh.new'])
 
     def test_sync_by_hand(self):
         self.configure(self.OTHER)
