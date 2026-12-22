@@ -1,5 +1,4 @@
 """Run the real USB, fan and WED scripts against fake UCI and sysfs."""
-import atexit
 import fcntl
 import json
 import os
@@ -15,6 +14,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+import parallel
 FAN = ROOT / 'package/luci-app-tr3600-fan/files'
 WIFI_TEMP = ROOT / 'package/luci-app-tr3600-home/files/usr/libexec/tr3600-wifi-temp'
 PATCH = (ROOT / 'patches/0001-mediatek-filogic-add-support-for-Cudy-TR3600-v1.patch').read_text()
@@ -293,8 +294,8 @@ class FanStart(unittest.TestCase):
         self.assertTrue(12 < start < 20)
 
 
-PROGRAMS = tempfile.TemporaryDirectory()
-atexit.register(PROGRAMS.cleanup)
+PROGRAMS = parallel.Programs('FAN')
+load_tests = parallel.load_tests
 
 
 class FanCurve(unittest.TestCase):
@@ -382,11 +383,7 @@ json_get_var() { eval "$1=\$VALUE"; }
         for name, text in {**tools, 'bin/cp': self.CP, 'bin/mv': self.MV, 'bin/uci': self.UCI, 'bin/logger': '#!/bin/sh\n', 'jshn.sh': self.JSHN, 'init': '#!/bin/sh\n',
                            'bin/sleep': '#!/bin/sh\necho "$1" > "$ROOT/asleep"\nread -r _ < "$ROOT/awake"\n'}.items():
             if name.startswith('bin/'):
-                # One file for all tests: macOS takes long to start a program for the first time.
-                program = Path(PROGRAMS.name) / name[4:]
-                if not program.exists():
-                    program.write_text(text)
-                    program.chmod(0o755)
+                program = PROGRAMS.put(name[4:], text)
                 (self.root / 'bin').mkdir(exist_ok=True)
                 (self.root / name).symlink_to(program)
                 continue

@@ -2,7 +2,6 @@
 
 The scan program needs the ucode interpreter; set UCODE to a command if it is not in PATH.
 """
-import atexit
 import fcntl
 import hashlib
 import json
@@ -20,14 +19,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ROOT / 'package/luci-app-tr3600-mesh/files'
-sys.path.insert(0, str(ROOT / 'scripts'))
+sys.path[:0] = [str(ROOT / 'scripts'), str(ROOT / 'tests')]
+import parallel
 from select_features import FEATURES, render, selected
 
 UCODE = shlex.split(os.environ.get('UCODE', 'ucode'))
 SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 # The places the scripts use on a router. Longer names that start with one of them count too.
-PLACES = re.compile(r'(?<![\w.])/(?:usr/lib(?:exec)?/tr3600-mesh|etc/(?:tr3600-mesh|shadow|dropbear|init\.d)|var/run/tr3600-mesh'
+PLACES = re.compile(r'(?<![\w.])/(?:usr/lib(?:exec)?/tr3600-mesh|etc/config/tr3600_mesh|etc/(?:tr3600-mesh|shadow|dropbear|init\.d)|var/run/tr3600-mesh'
                     r'|sys/class/net|proc/uptime|usr/share/libubox|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
 
 # Every fake first adds its name and arguments to the calls. One write per call keeps them apart.
@@ -94,7 +94,7 @@ if (defined $folder) {
 my $data = $store{now};
 my $values = $data->[1];
 
-sub fail { print STDERR "uci: $_[0]\n" unless $flags{'-q'}; exit 1 }
+sub fail { die "$_[0]\n" }
 sub sections { my $config = shift; return grep { /^\Q$config\E\.[^.]*\z/ } @{$data->[0]} }
 sub below { my ($data, $key) = @_; return grep { $_ eq $key or index($_, "$key.") == 0 } @{$data->[0]} }
 sub quoted { return "'" . $_[0] =~ s/'/'\\''/gr . "'" }
@@ -113,7 +113,8 @@ sub shown {
 	return join '.', $config, "\@$kind\[$place]", @option;
 }
 
-my $command = shift @ARGV;
+sub run {
+my ($command, $argument) = @_;
 # A test may want the script to be killed right before one of its changes.
 if (-e "$root/kill-at" and $command !~ /^(?:get|show|changes)$/) {
 	load('kill-at');
@@ -131,7 +132,7 @@ if (-d "$root/moments" and $command !~ /^(?:get|show|changes)$/) {
 	print $output $text;
 	close $output;
 }
-my ($name, $equals, $value) = ($ARGV[0] // '') =~ /^([^=]*)(=?)(.*)\z/s;
+my ($name, $equals, $value) = ($argument // '') =~ /^([^=]*)(=?)(.*)\z/s;
 my $key = resolve($name);
 if ($command eq 'get') {
 	fail('Entry not found') unless exists $values->{$key};
@@ -183,6 +184,23 @@ unless ($command =~ /^(?:get|show|changes)$/) {
 	close $output;
 	rename "$root/uci.json.new", "$root/uci.json";
 }
+}
+
+# Each command of a batch is noted as a call of "batch", and is saved before the next one, and one that fails does not stop the others.
+if ($ARGV[0] eq 'batch') {
+	my $input = do { local $/; <STDIN> };
+	while ($input =~ /\G(?:\s*\n)*(\w+)[ ]((?:[^\s'"\\]|\\.|'[^']*')+)[ ]*(?:\n|\z)/gcs) {
+		my ($command, $argument) = ($1, $2);
+		$argument =~ s/\\(.)|'([^']*)'/$1 \/\/ $2/ges;
+		open(my $calls, '>>', "$root/calls") or die;
+		print $calls join("\037", 'batch', $command, $argument, "\036", '');
+		close $calls;
+		eval { run($command, $argument); 1 } or print STDERR 'uci: ', $@;
+	}
+	print STDERR "uci: Parse error\n" if $input =~ /\G\s*\S/;
+} else {
+	eval { run(@ARGV); 1 } or do { print STDERR 'uci: ', $@ if $@ !~ /^\w[^\n]*\n\z/ or !$flags{'-q'}; exit 1 };
+}
 '''
 # Answers are kept by "<object> <method>", or by "list <object>" and the like for other commands: text, an exit status or null.
 FAKE_UBUS = FAKE_PERL + r'''
@@ -217,90 +235,88 @@ if sys.argv[1:] != ['-v', '-e', '/1 "%02x"']:
 print(sys.stdin.buffer.read().hex(), end='')
 '''
 # The part of jsonfilter the scripts need: names, places, * and comparisons such as [@.section="x"].
-FAKE_JSONFILTER = FAKE_PYTHON + r'''
-flags, expressions, text, limit, args = set(), [], None, None, sys.argv[1:]
-while args:
-    flag = args.pop(0)
-    if flag == '-e':
-        expressions.append(args.pop(0))
-    elif flag == '-s':
-        text = args.pop(0)
-    elif flag == '-i':
-        text = open(args.pop(0), encoding='utf-8').read()
-    elif flag == '-l':
-        limit = int(args.pop(0))
-    elif flag in ('-q', '-a'):
-        flags.add(flag)
-    else:
-        sys.exit('the fake jsonfilter has no ' + flag)
+FAKE_JSONFILTER = FAKE_PERL + r'''
+my ($all, $quiet, @expressions, $limit);
+while (@ARGV) {
+	my $flag = shift @ARGV;
+	if ($flag eq '-e') { push @expressions, shift @ARGV }
+	elsif ($flag eq '-s') { $text = shift @ARGV }
+	elsif ($flag eq '-i') { my $path = shift @ARGV; open(my $input, '<', $path) or exit 127; local $/; $text = <$input> }
+	elsif ($flag eq '-l') { $limit = shift @ARGV }
+	elsif ($flag eq '-a') { $all = 1 }
+	elsif ($flag eq '-q') { $quiet = 1 }
+	else { die "the fake jsonfilter has no $flag\n" }
+}
+$text = do { local $/; <STDIN> } // '' if !defined $text;
 
-def read(text):
-    values, place = [], 0
-    while text[place:].strip():
-        place += len(text[place:]) - len(text[place:].lstrip())
-        value, place = json.JSONDecoder().raw_decode(text, place)
-        values.append(value)
-        if '-a' not in flags:
-            return value
-    if not values:
-        raise ValueError
-    return values
-
-inside = lambda value: list(value.values()) if isinstance(value, dict) else value if isinstance(value, list) else []
-
-def step(values, rest):
-    """Follow a path from each of these values."""
-    while rest:
-        if found := re.match(r'\.(\w+)|\[\s*(?:"([^"]*)"|\'([^\']*)\')\s*\]', rest):
-            name = next(group for group in found.groups() if group is not None)
-            values = [value[name] for value in values if isinstance(value, dict) and name in value]
-        elif found := re.match(r'\.\*|\[\s*\*\s*\]', rest):
-            values = [item for value in values for item in inside(value)]
-        elif found := re.match(r'\[\s*(-?\d+)\s*\]', rest):
-            place = int(found[1])
-            values = [value[place] for value in values if isinstance(value, list) and -len(value) <= place < len(value)]
-        elif found := re.match(r'\[\s*@((?:\.\w+)+)\s*(!?=)\s*("[^"]*"|\'[^\']*\'|-?\d+|true|false)\s*\]', rest):
-            wanted = found[3][1:-1] if found[3][0] in '"\'' else json.loads(found[3])
-            values = [item for value in values for item in inside(value)
-                      if (other := step([item], found[1])) and (other == [wanted]) == (found[2] == '=')]
-        else:
-            sys.exit('the fake jsonfilter does not know ' + rest)
-        rest = rest[found.end():]
-    return [value for value in values if value is not None]
-
-def nested(value):
-    if isinstance(value, dict):
-        return '{ ' + ', '.join(f'{nested(key)}: {nested(item)}' for key, item in value.items()) + ' }' if value else '{ }'
-    if isinstance(value, list):
-        return '[ ' + ', '.join(map(nested, value)) + ' ]' if value else '[ ]'
-    return json.dumps(value, ensure_ascii=False).replace('/', '\\/')
-
-def exported(value):
-    if isinstance(value, (bool, int)):
-        return str(int(value))
-    if isinstance(value, float):
-        return f'{value:f}'
-    return "'" + (value if isinstance(value, str) else nested(value)).replace("'", "'\"'\"'") + "'"
-
-try:
-    data = read(sys.stdin.read() if text is None else text)
-except ValueError:
-    if '-q' not in flags:
-        print('Failed to parse JSON data', file=sys.stderr)
-    sys.exit(126)
-missing = False
-for expression in expressions:
-    variable, path = re.fullmatch(r'(?:(\w+)=)?[$@](.*)', expression, re.S).groups()
-    values = step([data], path)[:limit]
-    missing |= not values
-    if variable and values:
-        print(f'export {variable}=' + '\\ '.join(map(exported, values)), end='; ')
-    elif not variable:
-        for value in values:
-            print(value if isinstance(value, str) else nested(value))
-sys.exit(missing)
+# A value is [kind, content]: o has [names, {values}], a a list, s and n text. null is undef.
+sub value {
+	if (token('\{')) {
+		my (@names, %values);
+		until (token('\}')) { my $name = string(); token(':') or die "no colon\n"; push @names, $name; $values{$name} = value(); token(',') }
+		return ['o', [\@names, \%values]];
+	}
+	if (token('\[')) {
+		my @items;
+		until (token('\]')) { push @items, value(); token(',') }
+		return ['a', \@items];
+	}
+	return ['n', $1] if $text =~ /\G\s*(-?\d[\d.eE+-]*|true|false)\s*/gc;
+	return undef if token('null');
+	return ['s', string()];
+}
+sub inside { my $value = shift or return (); my ($kind, $content) = @$value; return $kind eq 'a' ? @$content : $kind eq 'o' ? map({ $content->[1]{$_} } @{$content->[0]}) : () }
+sub follow {
+	my ($path, @values) = @_;
+	while ($path ne '') {
+		if ($path =~ s/^\.(\w+)// or $path =~ s/^\[\s*"([^"]*)"\s*\]// or $path =~ s/^\[\s*'([^']*)'\s*\]//) {
+			my $name = $1;
+			@values = map { $_->[1][1]{$name} } grep { $_ and $_->[0] eq 'o' and exists $_->[1][1]{$name} } @values;
+		} elsif ($path =~ s/^\.\*// or $path =~ s/^\[\s*\*\s*\]//) {
+			@values = map { inside($_) } @values;
+		} elsif ($path =~ s/^\[\s*(-?\d+)\s*\]//) {
+			my $place = $1;
+			@values = map { $_->[1][$place] } grep { $_ and $_->[0] eq 'a' } @values;
+		} elsif ($path =~ s/^\[\s*@((?:\.\w+)+)\s*(!?=)\s*(?:"([^"]*)"|'([^']*)'|(-?\d+|true|false))\s*\]//) {
+			my ($inner, $equal, $wanted) = ($1, $2 eq '=', $3 // $4 // $5);
+			@values = grep { my ($found) = follow($inner, $_); $found and ($found->[1] eq $wanted) == $equal } map { inside($_) } @values;
+		} else {
+			die "the fake jsonfilter does not know $path\n";
+		}
+		@values = grep { defined } @values;
+	}
+	return @values;
+}
+sub quoted { return '"' . $_[0] =~ s{(["\\/\x00-\x1f])}{ ord $1 < 32 ? sprintf('\u%04x', ord $1) : "\\$1" }ger . '"' }
+sub nested {
+	my $value = shift or return 'null';
+	my ($kind, $content) = @$value;
+	return $content if $kind eq 'n';
+	return quoted($content) if $kind eq 's';
+	my @parts = $kind eq 'a' ? map({ nested($_) } @$content) : map({ quoted($_) . ': ' . nested($content->[1]{$_}) } @{$content->[0]});
+	my ($open, $close) = $kind eq 'a' ? ('[', ']') : ('{', '}');
+	return @parts ? "$open " . join(', ', @parts) . " $close" : "$open $close";
+}
+my $data;
+my $good = eval {
+	my @roots;
+	$text =~ /\G\s*/gc;
+	die "no JSON\n" if (pos($text) // 0) >= length $text;
+	do { push @roots, value(); $text =~ /\G\s*/gc } while $all and (pos($text) // 0) < length $text;
+	$data = $all ? ['a', \@roots] : $roots[0];
+	1;
+};
+if (!$good) { print STDERR "Failed to parse JSON data\n" unless $quiet; exit 126 }
+my $missing = 0;
+for my $expression (@expressions) {
+	my ($path) = $expression =~ /^[\$\@](.*)\z/s or die "the fake jsonfilter does not know $expression\n";
+	my @values = grep { defined } follow($path, $data);
+	splice @values, $limit if defined $limit and @values > $limit;
+	$missing = 1 unless @values;
+	print $_->[0] eq 's' ? $_->[1] : nested($_), "\n" for @values;
+}
+exit $missing;
 '''
-
 # What the scripts need of jshn.sh, as lines that the fake jshn makes one object of.
 JSHN = r"""
 json_line() { JSHN_LINES="$JSHN_LINES$1$(printf '\037')$2$(printf '\037')$3$(printf '\036')"; }
@@ -334,8 +350,8 @@ print $output, reverse(@ends), "\n";
 '''
 
 
-PROGRAMS = tempfile.TemporaryDirectory()
-atexit.register(PROGRAMS.cleanup)
+PROGRAMS = parallel.Programs('MESH')
+load_tests = parallel.load_tests
 
 
 class MeshShell(unittest.TestCase):
@@ -379,12 +395,8 @@ class MeshShell(unittest.TestCase):
 
     @staticmethod
     def program(text):
-        """A file with this program, the same one for all tests: macOS takes long to start one for the first time."""
-        path = Path(PROGRAMS.name) / hashlib.sha256(text.encode()).hexdigest()
-        if not path.exists():
-            path.write_text(text, encoding='utf-8')
-            path.chmod(0o755)
-        return path
+        """A file with this program, the same one for all tests."""
+        return PROGRAMS.put(hashlib.sha256(text.encode()).hexdigest(), text)
 
     def tool(self, name, body=''):
         """Replace a command with these lines of shell; its calls are noted."""
@@ -459,6 +471,13 @@ class Package(MeshShell):
         # Without it no state is known.
         self.assertIn('\t$(LN) /etc/config/tr3600_mesh $(1)/usr/lib/tr3600-mesh/saved\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
         self.assertIn('uci -q -c /usr/lib/tr3600-mesh get "saved.', (FILES / 'usr/lib/tr3600-mesh/common.sh').read_text(encoding='utf-8'))
+
+    def test_others_cannot_read_the_settings(self):
+        # They hold the key of the backhaul. uci keeps the mode, and so do settings that were kept, right or wrong.
+        self.assertIn('\tchmod 0600 $(1)/etc/config/tr3600_mesh\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
+        self.write('etc/config/tr3600_mesh', '')
+        self.execute('-c', f'cd "{self.root}/etc/uci-defaults" && ( . ./95-tr3600-mesh )')
+        self.assertEqual((self.root / 'etc/config/tr3600_mesh').stat().st_mode & 0o777, 0o600)
 
     def test_settings_survive_an_upgrade(self):
         self.assertIn('/etc/config/tr3600_mesh\n', (FILES.parent / 'Makefile').read_text(encoding='utf-8'))
@@ -1050,7 +1069,7 @@ class Satellite(MeshShell):
         self.convert()
         whole = self.settings()
         self.replace(self.ROUTER)
-        steps = len([call for call in self.calls('uci') if {'set', 'add_list', 'delete', 'commit'} & set(call)])
+        steps = len([call for call in self.calls('uci') + self.calls('batch') if {'set', 'add_list', 'delete', 'commit'} & set(call)])
         # Kill it right before a change, and start again with what was staged and saved.
         self.assertGreater(steps, 25)
         for last in [2, 3, *range(6, steps + 1, 7)]:
@@ -1283,6 +1302,10 @@ class Satellite(MeshShell):
         applied = hashlib.md5(payload.encode()).hexdigest()
         self.assertEqual(self.run_mesh('apply', stdin=payload).returncode, 0)
         self.assertEqual(self.report()['applied'], '')
+        # Anybody may see what programs are started with.
+        started = '\n'.join(' '.join(call) for call in self.calls() if call[0] != 'batch')
+        for secret in ('password', '$5$salt', 'b' * 63):
+            self.assertNotIn(secret, started)
         # The first daemon is killed during the reload.
         self.write('calls', '')
         self.tool('reload_config', 'kill -9 $PPID')
@@ -1297,6 +1320,26 @@ class Satellite(MeshShell):
         self.assertEqual([call for call in self.calls() if call[0] in ('reload_config', 'usteer', 'sleep')][:4], [['sleep', '2'], ['reload_config'], ['usteer', 'start'], ['sleep', '5']])
         self.assertEqual((len(self.calls('reload_config')), len(self.calls('usteer'))), (1, 1))
         self.assertEqual((self.pending(), self.report()['applied']), ([], applied))
+
+    def test_proof_of_the_credentials(self):
+        nonce = '0123456789abcdef' * 2
+        self.joining()
+        self.assertEqual((self.run_mesh('proof', nonce).returncode, self.run_mesh('proof', nonce).stdout), (1, ''))
+        for n, ssid in enumerate(self.ODD):
+            key = self.ODD[n - 1] * 2
+            self.joining()
+            # The main router reads them from its own settings.
+            self.configure({'wireless.mesh_bh_sta.ssid': ssid, 'wireless.mesh_bh_sta.key': key, 'tr3600_mesh.main.backhaul_ssid': ssid, 'tr3600_mesh.main.backhaul_key': key})
+            expected = hashlib.sha256(f'tr3600-mesh-proof\n{nonce}\n{ssid}\n{key}\n'.encode()).hexdigest() + '\n'
+            result = self.run_mesh('proof', nonce)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, ''))
+            self.assertEqual(self.functions('mesh_proof "$1" "$(mesh_saved main.backhaul_ssid)" "$(mesh_saved main.backhaul_key)"', nonce).stdout, expected)
+        for bad in ('', nonce[1:], nonce + '0', nonce.upper(), nonce[1:] + '\n', nonce[1:] + ';', '$(reboot)'):
+            result = self.run_mesh('proof', bad)
+            self.assertEqual((result.returncode, result.stdout), (1, ''))
+        for state in ('fresh', 'standalone', 'satellite'):
+            self.configure({'tr3600_mesh.node.state': state})
+            self.assertEqual((self.run_mesh('proof', nonce).returncode, self.run_mesh('proof', nonce).stdout), (1, ''))
 
     def test_one_apply_at_a_time(self):
         self.joining()
@@ -1383,7 +1426,7 @@ class Satellite(MeshShell):
         self.assertEqual(result.stdout, '')
         self.assertRegex(result.stderr, '^tr3600-mesh: .+\n$')
         self.assertEqual((self.settings(), (self.root / 'etc/shadow').read_text()), before)
-        self.assertEqual([call for call in self.calls('uci') if 'set' in call or 'commit' in call], [])
+        self.assertEqual([call for call in self.calls('uci') if {'set', 'batch', 'commit'} & set(call)], [])
         self.assertFalse((self.root / 'etc/dropbear/authorized_keys').exists())
         self.assertEqual(self.calls('reload_config') + self.calls('wifi'), [])
 
@@ -1541,7 +1584,8 @@ class Main(MeshShell):
         'dhcp.lan': 'dhcp', 'dhcp.lan.interface': 'lan', 'system.cfg01e48a': 'system', 'system.cfg01e48a.hostname': 'Main',
     }
     FORMED = {'tr3600_mesh.main.backhaul_ssid': 'TR-MESH-0a1b2c', 'tr3600_mesh.main.backhaul_key': 'b' * 63}
-    SATELLITE = {f'tr3600_mesh.{ID}': 'satellite', f'tr3600_mesh.{ID}.name': NAME, f'tr3600_mesh.{ID}.mac': LEASED}
+    SATELLITE = {f'tr3600_mesh.{ID}': 'satellite', f'tr3600_mesh.{ID}.name': NAME, f'tr3600_mesh.{ID}.mac': LEASED,
+                 f'tr3600_mesh.{ID}.hostkey': 'ssh-ed25519 AAAAhost'}
     # Whenever a script sleeps: note what the interface for pairing is made of, and give its guest an address.
     JOIN = r"""
         [ -e "$MESH_ROOT/nobody" ] || perl -0777 -ne '
@@ -1552,10 +1596,30 @@ class Main(MeshShell):
             open(my $lease, ">>", "$ENV{MESH_ROOT}/tmp/dhcp.leases") or die; print $lease "1 LEASED IP meshjoin-$token *\n";
         ' "$MESH_ROOT/uci.json"
     """.replace('LEASED', LEASED).replace('IP', IP)
+# dbclient with a satellite behind it. Like the real one it notes a new host key only with -y, and refuses a wrong one.
+    # At the address in the file "liar" there is somebody else, who takes everything.
     SATELLITE_ANSWERS = r"""
+        for word in "$@"; do case "$word" in root@*) host=${word#root@} ;; esac; done
+        read -r key < "$MESH_ROOT/hostkey"
+        line="$host ssh-ed25519 $key"
+        known="$HOME/.ssh/known_hosts"
+        case " $* " in *' -y '*) [ -e "$known" ] || { mkdir -p "$HOME/.ssh"; echo "$line" > "$known"; } ;; esac
+        found=
+        while read -r other; do [ "$other" != "$line" ] || found=1; done < "$known"
+        [ -n "$found" ] || exit 1
+        if [ -e "$MESH_ROOT/liar" ] && [ "$host" = "$(cat "$MESH_ROOT/liar")" ]; then
+            case "$*" in *' proof '*) cat "$MESH_ROOT/lie"; exit ;; esac
+            cat > "$MESH_ROOT/leaked"
+            exit
+        fi
         case "$*" in
-            *' leave') exit ;;
+            *' proof '*) NONCE=${word##* } perl -MDigest::SHA=sha256_hex -0777 -ne '
+                my $store = $_;
+                my ($ssid, $key) = map { $store =~ /"tr3600_mesh.main.backhaul_$_": "([^"]*)"/ } qw(ssid key);
+                print sha256_hex("tr3600-mesh-proof\n$ENV{NONCE}\n$ssid\n$key\n"), "\n"' "$MESH_ROOT/uci.json" ;;
+            *' leave') [ ! -e "$MESH_ROOT/deaf" ] ;;
             *' apply') cat > "$MESH_ROOT/sent"; [ ! -e "$MESH_ROOT/busy" ] || { rm "$MESH_ROOT/busy"; exit 1; }
+                [ ! -e "$MESH_ROOT/interrupt" ] || kill -"$(cat "$MESH_ROOT/interrupt")" "$(cat "$MESH_ROOT/main")"
                 [ -e "$MESH_ROOT/refuses" ] || echo "ok $(md5sum < "$MESH_ROOT/sent" | cut -c 1-32)" ;;
         esac
     """
@@ -1565,7 +1629,8 @@ class Main(MeshShell):
         self.write('proc/uptime', '1000.25 9.00\n')
         self.write('etc/shadow', 'root:$5$salt$hash:1:0:99999:7:::\n')
         self.write('tmp/dhcp.leases', '')
-        self.write('etc/init.d/usteer', FAKE_SHELL, 0o755)
+        self.write('hostkey', 'AAAAhost\n')
+        self.write('etc/init.d/usteer', FAKE_SHELL + '[ "$1" != enabled ] || [ -e "$MESH_ROOT/usteer-enabled" ]\n', 0o755)
         self.write('etc/tr3600-mesh/id_ed25519', 'key')
         self.tool('sleep', SLEEP)
         self.write('hook', self.JOIN)
@@ -1590,6 +1655,9 @@ class Main(MeshShell):
 
     def progress(self):
         return json.loads((self.root / 'var/run/tr3600-mesh/pair.json').read_text(encoding='utf-8'))
+
+    def usteer(self):
+        return [call[1] for call in self.calls('usteer') if call[1] != 'enabled']
 
     def nothing_left(self):
         self.assertEqual([key for data in self.store().values() for key in data if 'mesh_pair' in key], [])
@@ -1641,6 +1709,18 @@ class Main(MeshShell):
     def test_unsaved_changes_of_others_are_not_saved(self):
         self.replace(self.ROUTER, {'wireless.default_radio0.ssid': 'half'})
         self.refused('未保存')
+        # What an earlier pairing has left is no reason to save them either; both can wait.
+        left = {'wireless.mesh_bh': 'wifi-iface', 'network.cfg010f15.stp': '1'}
+        self.replace({**self.ROUTER, **self.FORMED, **left}, {'wireless.default_radio0.ssid': 'half', 'wireless.mesh_pair': 'wifi-iface'})
+        result = self.run_mesh('add', self.NEW)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('未保存', result.stderr)
+        self.main('main_recover')
+        self.assertEqual(self.store(), {'saved': {**self.ROUTER, **self.FORMED, **left}, 'now': {**self.ROUTER, **self.FORMED, **left, 'wireless.default_radio0.ssid': 'half'}})
+        # But what a killed main_form has staged is from here.
+        self.write('var/run/tr3600-mesh/forming', '')
+        self.main('main_recover')
+        self.assertEqual({key: value for key, value in self.settings().items() if key not in self.ROUTER}, {})
 
     def test_add_starts_one_pairing_with_procd(self):
         result = self.run_mesh('add', self.NEW)
@@ -1659,8 +1739,13 @@ class Main(MeshShell):
         with (self.root / 'var/run/tr3600-mesh/pair.lock').open('w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.refused('另一台')
-        # It was killed.
+            # main_add may be about to start it.
+            self.assertEqual(json.loads(self.run_mesh('progress').stdout)['stage'], 'pairing')
+        # It was killed. The first to notice cleans up.
+        self.replace(self.ROUTER, {'wireless.mesh_pair': 'wifi-iface'})
         self.assertEqual(json.loads(self.run_mesh('progress').stdout)['stage'], 'failed')
+        self.nothing_left()
+        self.assertEqual(self.calls('wifi'), [['wifi', 'reload']])
 
     # Searching
 
@@ -1702,10 +1787,14 @@ class Main(MeshShell):
         self.assertEqual((after['tr3600_mesh.main.backhaul_ssid'], after['tr3600_mesh.main.backhaul_key']), (ssid, key))
         self.assertEqual([after[f'network.cfg010f15.{name}'] for name in ('stp', 'priority')] + [after['wireless.radio1.background_radar']], ['1', '4096', '1'])
         self.assertEqual([after[f'wireless.default_radio{n}.{name}'] for n in (0, 1) for name in ('ieee80211k', 'bss_transition')], ['1'] * 4)
-        self.assertEqual(self.calls('usteer'), [['usteer', 'enable'], ['usteer', 'start']])
+        self.assertEqual(self.usteer(), ['enable', 'start'])
         self.assertEqual(sorted(path.name for path in (self.root / 'etc/tr3600-mesh').iterdir()), ['id_ed25519'])
-        satellite = {name: after[f'tr3600_mesh.{self.ID}.{name}'] for name in ('bssid', 'model', 'name', 'mac')}
-        self.assertEqual(satellite, {'bssid': self.NEW, 'model': 'tr3000', 'name': self.NAME, 'mac': self.LEASED})
+        satellite = {name: after[f'tr3600_mesh.{self.ID}.{name}'] for name in ('bssid', 'model', 'name', 'mac', 'hostkey')}
+        self.assertEqual(satellite, {'bssid': self.NEW, 'model': 'tr3000', 'name': self.NAME, 'mac': self.LEASED, 'hostkey': 'ssh-ed25519 AAAAhost'})
+        # Anybody may see what programs are started with.
+        started = '\n'.join(' '.join(call) for call in self.calls() if call[0] != 'batch')
+        for secret in (key, 'password', '$5$salt$hash'):
+            self.assertNotIn(secret, started)
         self.assertRegex(after[f'tr3600_mesh.{self.ID}.added'], '^[0-9]+$')
         # The init script starts the daemon for it.
         self.assertEqual(json.loads(self.calls('ubus', 'call', 'service', 'event')[0][4])['data'], {'package': 'tr3600_mesh'})
@@ -1715,7 +1804,7 @@ class Main(MeshShell):
         self.pair()
         now = self.settings()
         now[f'tr3600_mesh.{self.ID}.added'] = after[f'tr3600_mesh.{self.ID}.added']
-        self.assertEqual((now, self.calls('usteer')), (after, []))
+        self.assertEqual((now, self.usteer()), (after, []))
         self.assertEqual([call[-1] for call in self.calls('uci') if 'commit' in call], ['tr3600_mesh'])
         self.assertEqual(self.calls('wifi'), [['wifi', 'reload']] * 2)
 
@@ -1743,16 +1832,27 @@ class Main(MeshShell):
         self.assertLess(float((self.root / 'proc/uptime').read_text().split()[0]), 1100)
         # As it was before, options that were not set too.
         self.assertEqual(self.settings(), self.ROUTER)
-        self.assertEqual(self.calls('usteer')[-2:], [['usteer', 'disable'], ['usteer', 'stop']])
+        self.assertEqual(self.usteer(), ['enable', 'start', 'disable', 'stop'])
         (self.root / 'nobody').unlink()
         self.write('refuses', '')
+        self.write('usteer-enabled', '')
         self.write('calls', '')
         self.pair('failed')
         self.assertIn('没有发送成功', self.progress()['message'])
         self.assertEqual(self.settings(), self.ROUTER)
         # A bounded number of times, and then it need not wait for its time limit.
-        self.assertEqual([call[-1].split()[-1] for call in self.calls('dbclient')], ['apply'] * 5 + ['leave'])
+        self.assertEqual([call[-1].split()[1] for call in self.calls('dbclient')], ['proof'] + ['apply'] * 5 + ['leave'])
+        # The owner had it on before.
+        self.assertEqual(self.usteer(), ['enable', 'start'])
         self.assertNotIn('password', self.progress()['message'])
+        # It may have taken them, so it stays in the list unless it has left for certain.
+        self.write('deaf', '')
+        self.pair('failed')
+        self.assertIn('列表', self.progress()['message'])
+        self.assertEqual(self.settings()[f'tr3600_mesh.{self.ID}.mac'], self.LEASED)
+        self.assertIn('wireless.mesh_bh', self.settings())
+        self.replace(self.ROUTER)
+        self.write('nobody', '')
         # The mesh of others stays.
         self.configure({**self.FORMED, **self.SATELLITE, 'wireless.mesh_bh': 'wifi-iface'})
         before = self.settings()
@@ -1762,7 +1862,70 @@ class Main(MeshShell):
     def test_a_busy_satellite_is_asked_again(self):
         self.write('busy', '')
         self.pair()
-        self.assertEqual(len(self.calls('dbclient')), 2)
+        self.assertEqual(len(self.calls('dbclient')), 3)
+
+    def test_an_interruption_while_sending_leaves_a_satellite(self):
+        # TERM, and KILL for a power cut. The satellite took the settings and has no time limit any more.
+        code = f'echo $$ > "$MESH_ROOT/main"\n. "{self.root}/usr/libexec/tr3600-mesh"'
+        start = f'procd_open_instance() {{ echo "$1"; }}; procd_set_param() {{ :; }}; procd_close_instance() {{ :; }}\n. "{self.root}/etc/init.d/tr3600-mesh"\nstart_service'
+        for name in ('TERM', 'KILL'):
+            with self.subTest(signal=name):
+                self.replace(self.ROUTER)
+                self.write('tmp/dhcp.leases', '')
+                self.write('interrupt', name)
+                result = self.execute('-c', code, 'sh', 'pair', self.NEW)
+                self.assertEqual(result.returncode, {'TERM': 143, 'KILL': -9}[name])
+                (self.root / 'interrupt').unlink()
+                if name == 'TERM':
+                    self.assertEqual(self.progress()['stage'], 'failed')
+                    self.assertIn('列表', self.progress()['message'])
+                    self.nothing_left()
+                # Staged changes do not survive a restart.
+                self.replace(self.settings())
+                self.assertEqual(self.execute('-c', start).stdout, 'daemon\nradar\n')
+                after = self.settings()
+                self.assertEqual((after['wireless.mesh_bh.mode'], after[f'tr3600_mesh.{self.ID}'], after[f'tr3600_mesh.{self.ID}.name']), ('ap', 'satellite', self.NAME))
+                # The settings can be sent again later, and are the same.
+                sent = (self.root / 'sent').read_text(encoding='utf-8')
+                result = self.main('main_payload "$1" | main_ssh "$1" "tr3600-mesh apply"', self.ID)
+                self.assertEqual(result.stdout, f'ok {hashlib.md5(sent.encode()).hexdigest()}\n')
+                self.assertNotIn('leave', str(self.calls('dbclient')))
+
+    def test_only_the_router_that_did_wps_gets_the_settings(self):
+        liar = '192.168.1.66'
+        self.write('liar', liar)
+        # The name goes to the last one that asks for it.
+        self.write('hook', f'[ -s "$MESH_ROOT/tmp/dhcp.leases" ] || again=1\n{self.JOIN}\n[ -z "$again" ] || sed "s/ {self.LEASED} [^ ]*/ {self.NEW} {liar}/" "$MESH_ROOT/tmp/dhcp.leases" > "$MESH_ROOT/new" && '
+                           '[ -z "$again" ] || mv "$MESH_ROOT/new" "$MESH_ROOT/tmp/dhcp.leases"')
+        for lie in ('', 'f' * 64 + '\n'):
+            with self.subTest(lie=lie):
+                self.write('lie', lie)
+                self.write('tmp/dhcp.leases', '')
+                self.write('calls', '')
+                self.pair()
+                hosts = [call[-2] for call in self.calls('dbclient')]
+                self.assertEqual((hosts[0], hosts[-1], len(hosts)), (f'root@{liar}', f'root@{self.IP}', 3))
+                self.assertFalse((self.root / 'leaked').exists())
+                self.assertEqual(self.settings()[f'tr3600_mesh.{self.ID}.mac'], self.LEASED)
+        # Alone it gets nothing for the whole time, and a new question each time.
+        self.replace(self.ROUTER)
+        self.write('liar', self.IP)
+        self.write('hook', self.JOIN)
+        self.write('calls', '')
+        self.pair('failed')
+        asked = [call[-1] for call in self.calls('dbclient')]
+        self.assertGreater(len(asked), 1)
+        self.assertEqual(len(set(asked)), len(asked))
+        for question in asked:
+            self.assertRegex(question, ' proof [0-9a-f]{32}$')
+        self.assertFalse((self.root / 'leaked').exists())
+        self.assertEqual(self.settings(), self.ROUTER)
+
+    def test_wps_waits_for_the_reload(self):
+        # Until then the interface may be that of an earlier pairing.
+        self.answer({'network.wireless status': {'radio1': {'up': True, 'pending': True, 'interfaces': [{'section': 'mesh_pair', 'ifname': 'phy1-ap2'}]}}})
+        self.pair('failed')
+        self.assertEqual([call for call in self.calls('ubus') if 'wps_start' in call], [])
 
     def test_a_pairing_that_is_stopped_cleans_up(self):
         self.write('hook', 'kill -TERM $PPID')
@@ -1841,18 +2004,25 @@ class Main(MeshShell):
     # Talking to it
 
     def test_stale_host_key_is_forgotten(self):
-        self.write('etc/tr3600-mesh/.ssh/known_hosts', f'{self.IP} ssh-ed25519 old\n{self.IP}0 ssh-ed25519 other\n192x168.1.2 ssh-ed25519 odd\n')
-        self.tool('dbclient', 'cat "$HOME/.ssh/known_hosts" >> "$MESH_ROOT/known"\n' + self.SATELLITE_ANSWERS)
+        # A satellite that was reset has a new key, here at its old address and with its old section.
+        self.configure({**self.FORMED, **self.SATELLITE, 'wireless.mesh_bh': 'wifi-iface', f'tr3600_mesh.{self.ID}.hostkey': 'ssh-ed25519 AAAAold'})
         self.pair()
-        kept = f'{self.IP}0 ssh-ed25519 other\n192x168.1.2 ssh-ed25519 odd\n'
-        self.assertEqual((self.root / 'known').read_text(), kept)
-        self.assertEqual(self.calls('dbclient')[0], ['dbclient', '-y', '-o', 'BatchMode=yes', '-i', f'{self.root}/etc/tr3600-mesh/id_ed25519',
-                                                     f'root@{self.IP}', f'{self.root}/usr/libexec/tr3600-mesh apply'])
-        self.assertEqual(self.calls('timeout')[0][1], '30')
-        # Later a wrong key is a reason to stop.
-        self.write('etc/tr3600-mesh/.ssh/known_hosts', f'{self.IP} ssh-ed25519 new\n')
+        self.assertEqual(self.settings()[f'tr3600_mesh.{self.ID}.hostkey'], 'ssh-ed25519 AAAAhost')
+        # New keys are only taken for the proof.
+        client = ['-o', 'BatchMode=yes', '-i', f'{self.root}/etc/tr3600-mesh/id_ed25519', f'root@{self.IP}']
+        proof, apply = self.calls('dbclient')
+        self.assertEqual((proof[:-1], apply), (['dbclient', '-y', *client], ['dbclient', *client, f'{self.root}/usr/libexec/tr3600-mesh apply']))
+        self.assertEqual([call[1] for call in self.calls('timeout')], ['10', '30'])
+        # The same router may get another address later.
+        self.write('tmp/dhcp.leases', f'1 {self.LEASED} 192.168.1.20 * *\n')
         self.assertEqual(self.main('main_ssh "$1" report', self.ID).returncode, 0)
-        self.assertEqual((self.root / 'known').read_text(), f'{kept}{self.IP} ssh-ed25519 new\n')
+        # Another key is a reason to stop.
+        self.write('hostkey', 'AAAAother\n')
+        (self.root / 'sent').unlink()
+        self.assertNotEqual(self.main('main_ssh "$1" "x apply"', self.ID, stdin='secret').returncode, 0)
+        self.assertFalse((self.root / 'sent').exists())
+        self.assertEqual([call for call in self.calls('dbclient')[2:] if '-y' in call], [])
+        self.assertEqual(list((self.root / 'var/run/tr3600-mesh').glob('ssh*')), [])
 
     def test_address_from_the_leases(self):
         self.configure(self.SATELLITE)

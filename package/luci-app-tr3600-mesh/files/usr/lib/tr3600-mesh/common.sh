@@ -74,13 +74,24 @@ mesh_fronthaul() {
 mesh_ifname() { ubus call network.wireless status 2>/dev/null | jsonfilter -q -l 1 -e "@[*].interfaces[@.section=\"$1\"].ifname"; }
 
 # mesh_set <section> <option> <value>...: stage options; an empty value deletes one.
+# On stdin, as anybody can read the arguments of a process and some values are keys.
 mesh_set() {
-	local section=$1
+	local section=$1 batch= rest value
 	shift
 	while [ $# -gt 0 ]; do
-		uci -q set "$section.$1=$2" || return 1
+		rest=$2
+		value=
+		while :; do
+			case "$rest" in *\'*) ;; *) break ;; esac
+			value="$value${rest%%\'*}'\\''"
+			rest=${rest#*\'}
+		done
+		batch="${batch}set $section.$1='$value$rest'
+"
 		shift 2
 	done
+	# Its exit status says nothing, but errors are the only thing it prints here.
+	[ -z "$(printf '%s' "$batch" | uci batch 2>&1)" ]
 }
 
 # The section of the bridge of the LAN.
@@ -106,4 +117,13 @@ mesh_network() {
 		*) return 1 ;;
 	esac
 	case "$4" in ''|0|1) ;; *) return 1 ;; esac
+}
+
+# mesh_proof <nonce> <ssid> <key>: shows that somebody has the credentials of the
+# backhaul. None of the three can have a line break, so the lines are unambiguous.
+mesh_proof() {
+	local hash
+	case "$1$2$3" in *'
+'*) return 1 ;; esac
+	hash=$(printf '%s\n' tr3600-mesh-proof "$1" "$2" "$3" | sha256sum) && hash=${hash%% *} && [ "${#hash}" = 64 ] && echo "$hash"
 }

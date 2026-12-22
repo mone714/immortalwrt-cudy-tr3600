@@ -167,6 +167,17 @@ satellite_loop() {
 	done
 }
 
+# satellite_proof <nonce>: show the main router that this is the router that did WPS
+# with it. Only while it waits for the settings, and once it can.
+satellite_proof() {
+	local LC_ALL=C ssid key
+	case "$1" in *[!0-9a-f]*) satellite_fail 'the nonce is not valid'; return 1 ;; esac
+	[ "${#1}" = 32 ] || { satellite_fail 'the nonce is not valid'; return 1; }
+	[ "$(mesh_state)" = joining ] && ssid=$(uci -q get wireless.mesh_bh_sta.ssid) && key=$(uci -q get wireless.mesh_bh_sta.key) ||
+		{ satellite_fail 'this router has no credentials to prove'; return 1; }
+	mesh_proof "$1" "$ssid" "$key"
+}
+
 # Take over the settings on stdin and print "ok <hash>". Nothing changes unless all
 # of them are fine. An access point that has them already reloads nothing.
 satellite_apply() {
@@ -254,7 +265,11 @@ satellite_take() {
 		uci -q get 'system.@system[0]' >/dev/null && uci -q get 'usteer.@usteer[0]' >/dev/null && grep -q '^root:[^:]*:' /etc/shadow ||
 		{ satellite_fail 'this router lacks a part that the settings are for'; return 1; }
 	( umask 077
-		printf '%s\n' "$main_pubkey" > "$keys" && sed "s|^root:[^:]*:|root:$root_hash:|" /etc/shadow > "$shadow" ) || return 1
+		# Without a command that would have the hash in its arguments.
+		printf '%s\n' "$main_pubkey" > "$keys" && while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in root:*:*) line=${line#root:}; line="root:$root_hash:${line#*:}" ;; esac
+			printf '%s\n' "$line" || exit 1
+		done < /etc/shadow > "$shadow" ) || return 1
 
 	[ "$country" != 00 ] || country=
 	mesh_set 'usteer.@usteer[0]' network lan &&

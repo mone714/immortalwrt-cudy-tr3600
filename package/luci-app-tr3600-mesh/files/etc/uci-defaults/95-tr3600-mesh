@@ -4,6 +4,8 @@
 . /usr/lib/tr3600-mesh/common.sh
 . /usr/lib/tr3600-mesh/fresh.sh
 
+# It holds the key of the backhaul, and settings that were kept bring their old mode.
+[ ! -f /etc/config/tr3600_mesh ] || chmod 0600 /etc/config/tr3600_mesh
 fresh_detect
 decided=$?
 # Every new image starts usteer again. It is only of use in a mesh.

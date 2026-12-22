@@ -86,6 +86,8 @@ sed -i "/^<IP，点要转义> /d" "$HOME/.ssh/known_hosts"
 dbclient -y -o BatchMode=yes -i "$HOME/id_ed25519" root@<IP> '<命令>'
 ```
 
+实际实现不删行，而是固定主机密钥：只在配对时用 `-y`，把得到的密钥存进该子路由的 UCI 节；以后每次连接用一个临时的 `$HOME`，其中 `known_hosts` 只有“当前 IP + 该密钥”一行。用镜像里的 dropbear 在回环接口实测：密钥相符时执行命令，不符或没有时在登录前就退出（状态 1）。
+
 `$HOME` 目录必须先存在；`.ssh/known_hosts` 会自动创建。下发 root 密码后空密码登录即失效，之后只靠 `/etc/dropbear/authorized_keys`，所以密钥要在同一次 `apply` 里写好。
 
 ## 4. LuCI 登录会话
