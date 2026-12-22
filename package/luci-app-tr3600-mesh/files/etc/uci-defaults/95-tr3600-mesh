@@ -3,6 +3,7 @@
 # 99-default-settings leave the notes that tell a new router from a used one.
 . /usr/lib/tr3600-mesh/common.sh
 . /usr/lib/tr3600-mesh/fresh.sh
+. /usr/lib/tr3600-mesh/satellite.sh
 
 # It holds the key of the backhaul, and settings that were kept bring their old mode.
 [ ! -f /etc/config/tr3600_mesh ] || chmod 0600 /etc/config/tr3600_mesh
@@ -11,4 +12,6 @@ decided=$?
 # Every new image starts usteer again. It is only of use in a mesh.
 [ "$(mesh_state)" = satellite ] || mesh_has_satellites ||
 	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer disable
+# A new image may bring services that the old one did not have. They have not started yet.
+case "$(mesh_state)" in satellite|joining) satellite_services_off ;; esac
 exit $decided

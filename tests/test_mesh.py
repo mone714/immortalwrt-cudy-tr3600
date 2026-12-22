@@ -878,6 +878,7 @@ class Satellite(MeshShell):
         'network.wan6': 'interface', 'network.wan6.device': 'eth0', 'network.wan6.proto': 'dhcpv6',
         'dhcp.lan': 'dhcp', 'dhcp.lan.interface': 'lan', 'dhcp.lan.dhcpv6': 'server', 'dhcp.lan.ra': 'server',
         'system.cfg01e48a': 'system', 'system.cfg01e48a.hostname': 'ImmortalWrt', 'usteer.cfg01': 'usteer', 'usteer.cfg01.network': 'wan',
+        'quickstart.main': 'quickstart',
     }
 
     def setUp(self):
@@ -1045,6 +1046,7 @@ class Satellite(MeshShell):
             'network.cfg010f15.ports': ['eth1', 'eth0'], 'network.cfg010f15.stp': '1',
             'dhcp.lan.ignore': '1', 'dhcp.lan.dhcpv6': 'disabled', 'dhcp.lan.ra': 'disabled',
             'wireless.radio0.country': 'CN', 'wireless.radio1.country': 'CN', 'wireless.radio0.background_radar': None, 'wireless.radio1.background_radar': None,
+            'quickstart.main.disableDHNS': '1', 'quickstart.main.disable_dhns': '1',
             'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000', 'tr3600_mesh.node.bssid': self.OWN}
         self.assertEqual({key: after.get(key) for key in expected}, expected)
         self.assertEqual({key: value for key, value in after.items() if key.startswith('wireless.mesh_bh_sta')}, {
@@ -1054,6 +1056,31 @@ class Satellite(MeshShell):
         for name in self.SERVICES:
             self.assertEqual(self.calls(name), [] if name == 'zerotier' else [[name, 'disable'], [name, 'stop']])
         self.assertEqual(self.calls('dnsmasq') + self.calls('ustpd'), [])
+
+    def test_a_service_that_hangs_does_not_stop_joining(self):
+        self.write('etc/init.d/openclash', FAKE_SHELL + '[ "$1" = disable ] || exec /bin/sleep 50\n', 0o755)
+        self.write('etc/init.d/ddns', FAKE_SHELL, 0o755)
+        self.tool('timeout', '[ "$*" != "20 $MESH_ROOT/etc/init.d/openclash stop" ] || exit 143\nshift\nexec "$@"')
+        self.convert()
+        self.assertEqual((self.state(), self.calls('ddns')), ('joining', [['ddns', 'disable'], ['ddns', 'stop']]))
+
+    def test_an_image_without_the_wizard(self):
+        self.replace({key: value for key, value in self.ROUTER.items() if not key.startswith('quickstart')})
+        self.convert()
+        self.assertEqual((self.state(), self.settings('quickstart')), ('joining', {}))
+
+    def test_services_of_a_new_image_stay_off_on_a_satellite(self):
+        for name in self.SERVICES:
+            self.write(f'etc/init.d/{name}', FAKE_SHELL, 0o755)
+        for state, off in (('satellite', True), ('joining', True), ('standalone', False), ('fresh', False)):
+            with self.subTest(state=state):
+                self.write('calls', '')
+                self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
+                result = self.execute(self.root / 'etc/uci-defaults/95-tr3600-mesh')
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                # They do not run yet, so there is nothing to stop.
+                self.assertEqual([call for call in self.calls() if call[0] in self.SERVICES], [[name, 'disable'] for name in self.SERVICES] if off else [])
+                self.assertEqual(self.settings('quickstart'), {'quickstart.main': 'quickstart', **({'quickstart.main.disableDHNS': '1', 'quickstart.main.disable_dhns': '1'} if off else {})})
 
     def test_no_wifi_of_its_own_while_joining(self):
         # It has no password yet, and is a part of the LAN of the main router.
@@ -1661,7 +1688,7 @@ class Satellite(MeshShell):
         for call in self.calls():
             if call[0] == 'at':
                 now = int(call[1])
-            elif call[0] == 'batch' and call[1] == 'set' or call[0] == 'uci' and {'set', 'revert', 'delete'} & set(call):
+            elif call[0] == 'uci' and {'set', 'revert', 'delete'} & set(call):
                 if 'mesh_bh_sta.disabled' in call[-1]:
                     out = 'out' if call[-1].endswith('=1') else 'back'
             elif call[0] == 'wifi':
@@ -1709,10 +1736,16 @@ class Satellite(MeshShell):
     def test_other_cables_do_not_matter(self):
         self.assertEqual(self.cabled('eth1=$((t / 60 % 2))', 10), [(120, 'out')])
 
-    def test_a_restart_of_the_main_router_changes_nothing(self):
-        # Three minutes, in which its port loses the link for a moment. A single ping may get lost too.
+    def test_a_restart_of_the_main_router_with_moments_without_link_changes_nothing(self):
+        # Three minutes, in which its port loses the link twice for a moment. A single ping may get lost too.
         world = 'main=1 eth0=1; [ $t -lt 300 ] || [ $t -ge 480 ] || { main=; echo 0 > "$MESH_ROOT/sys/class/net/phy0-ap0/carrier"; }; case $t in 300|400) eth0=0 ;; 600) main= ;; esac'
         self.assertEqual(self.cabled(world, 16), [(120, 'out')])
+
+    def test_a_restart_of_the_main_router_with_a_long_loss_of_link(self):
+        # On a direct cable this looks like a pulled one: the client is back once, and out again when the
+        # main router has been there for a while, longer after the second time.
+        world = 'main=1 eth0=1; for at in 300 1500; do [ $t -lt $at ] || [ $t -ge $((at + 180)) ] || main=; [ $t -lt $at ] || [ $t -ge $((at + 60)) ] || eth0=0; done'
+        self.assertEqual(self.cabled(world, 60, step=10), [(120, 'out'), (310, 'back'), (720, 'out'), (1510, 'back'), (2160, 'out')])
 
     def test_a_main_router_that_stays_silent(self):
         # The cable may be pulled at the far side of a switch. Once is enough, however long it takes.
@@ -1758,6 +1791,47 @@ class Satellite(MeshShell):
         self.cabled(':', 5)
         self.restart()
         self.assertEqual(self.cabled(':', 5, setup=False), [(120, 'out')])
+
+    def test_a_saved_option_is_cleaned_up_at_the_start(self):
+        # "uci commit wireless" by hand, or a new USB Wi-Fi adapter, saves what was only staged.
+        self.cabled(':', 5)
+        saved = self.settings()
+        for others, start in (({}, ''), ({}, ': > "$MESH_ROOT/commit-fails"')):
+            with self.subTest(start=start):
+                (self.root / 'commit-fails').unlink(missing_ok=True)
+                self.replace({**saved, 'wireless.mesh_bh_sta.disabled': '1'})
+                self.restart()
+                self.assertEqual(self.cabled('main= eth0=0', 15, step=15, setup=False, start=start), [(0, 'back')])
+                self.assertFalse(self.out())
+                if not start:
+                    self.assertEqual(self.settings(), saved)
+        (self.root / 'commit-fails').unlink()
+        # With the cable, the two minutes start again.
+        self.replace({**saved, 'wireless.mesh_bh_sta.disabled': '1'})
+        self.restart()
+        self.assertEqual(self.cabled(':', 5, setup=False), [(0, 'back'), (120, 'out')])
+        self.assertEqual(self.settings(), saved)
+        # Only at the first start: a later daemon leaves alone what this one did.
+        self.assertEqual(self.cabled(':', 5, setup=False), [])
+
+    def test_a_saved_option_is_cleaned_up_with_the_return(self):
+        self.cabled(':', 5)
+        saved = self.settings()
+        self.assertEqual(self.run_common('uci commit wireless').returncode, 0)
+        self.assertEqual(self.option('wireless.mesh_bh_sta.disabled'), '1')
+        self.assertEqual(self.cabled('main= eth0=0', 5, setup=False, start='ports=eth0'), [(5, 'back')])
+        self.assertEqual(self.settings(), saved)
+
+    def test_the_cleaning_saves_no_changes_of_others(self):
+        self.satellite()
+        self.configure({'wireless.mesh_bh_sta.disabled': '1'})
+        saved = self.settings()
+        self.assertEqual(self.cabled('main= eth0=0', 5, setup=False, start='uci set wireless.radio0.channel=11'), [(0, 'back')])
+        self.assertFalse(self.out())
+        self.assertEqual(self.settings(), saved)
+        # The next return has nothing in its way.
+        self.assertEqual(self.functions('uci commit wireless').returncode, 0)
+        self.assertNotIn('wireless.mesh_bh_sta.disabled', self.settings())
 
     def test_a_new_daemon_goes_on_without_the_client(self):
         self.cabled(':', 5)
@@ -1896,7 +1970,7 @@ class MainRouter(MeshShell):
         'wireless.default_radio1.ssid': 'Home 5G', 'wireless.default_radio1.encryption': 'sae', 'wireless.default_radio1.key': 'password5',
         'network.cfg010f15': 'device', 'network.cfg010f15.name': 'br-lan', 'network.cfg010f15.type': 'bridge', 'network.cfg010f15.priority': '32768',
         'network.lan': 'interface', 'network.lan.device': 'br-lan', 'network.lan.proto': 'static',
-        'dhcp.lan': 'dhcp', 'dhcp.lan.interface': 'lan', 'system.cfg01e48a': 'system', 'system.cfg01e48a.hostname': 'Main',
+        'dhcp.lan': 'dhcp', 'dhcp.lan.interface': 'lan', 'dhcp.lan.dhcpv4': 'server', 'system.cfg01e48a': 'system', 'system.cfg01e48a.hostname': 'Main',
     }
     FORMED = {'tr3600_mesh.main.backhaul_ssid': 'TR-MESH-0a1b2c', 'tr3600_mesh.main.backhaul_key': 'b' * 63}
     SATELLITE = {f'tr3600_mesh.{ID}': 'satellite', f'tr3600_mesh.{ID}.name': NAME, f'tr3600_mesh.{ID}.mac': LEASED,
@@ -2008,11 +2082,15 @@ class Main(MainRouter):
     # Whether a router may be added
 
     def test_bypass_main_cannot_add(self):
-        for change in ({'network.lan.proto': 'dhcp'}, {'dhcp.lan.ignore': '1'}):
+        # Without dhcpv4, dnsmasq of this image gives out no addresses.
+        for change in ({'network.lan.proto': 'dhcp'}, {'dhcp.lan.ignore': '1'}, {'dhcp.lan.dhcpv4': 'disabled'}, {'dhcp.lan.dhcpv4': None}, {'dhcp.lan.interface': 'guest'}):
             with self.subTest(change=change):
-                self.replace({**self.ROUTER, **change})
+                self.replace({key: value for key, value in {**self.ROUTER, **change}.items() if value is not None})
                 self.refused(f'^{self.MESSAGE}$')
         self.replace(self.ROUTER)
+        self.assertEqual(self.main('main_eligible').returncode, 0)
+        # The section may have another name, as only its interface counts.
+        self.replace({key.replace('dhcp.lan', 'dhcp.cfg02'): value for key, value in self.ROUTER.items()})
         self.assertEqual(self.main('main_eligible').returncode, 0)
 
     def test_settings_that_cannot_be_sent_are_refused_first(self):
@@ -2164,6 +2242,7 @@ class Main(MainRouter):
         self.addCleanup(os.environ.pop, 'MESH_PAIR_TIMEOUT')
         self.pair('failed')
         self.assertIn('没有响应', self.progress()['message'])
+        self.assertIn('约 7 分钟后再搜索', self.progress()['message'])
         self.assertLess(float((self.root / 'proc/uptime').read_text().split()[0]), 1100)
         # As it was before, options that were not set too.
         self.assertEqual(self.settings(), self.ROUTER)
@@ -3447,6 +3526,7 @@ echo "$pair"''')
         self.tool('timeout', 'echo "$(($3 + 100)).25 9.00" > "$MESH_ROOT/proc/uptime"\nexit 143')
         self.run_job()
         self.assertEqual(self.calls('timeout')[0][1:4], ['-k', '10', '300'])
+        self.assertIn('如仍有异常，请重启路由器', json.loads((self.root / 'var/run/tr3600-mesh/job.json').read_text(encoding='utf-8'))['message'])
         job = self.rpc('progress')['job']
         self.assertEqual(job['state'], 'failed')
         self.assertIn('超过 5 分钟', job['message'])
@@ -3696,6 +3776,23 @@ echo "$pair"''')
         self.assertEqual(before, after)
 
     @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_page_that_never_hears_of_the_reset_again(self):
+        satellite = {'role': 'satellite', 'eligible': False, 'message': '', 'main_name': 'x', 'backhaul': 'wired', 'clients': 5, 'satellites': []}
+        waiting, over, asked, later = self.control("""router.leave = router.progress = router.status = null; await page.start('leave');
+            const seen = []; await wait(300); seen.push(shown); await wait(70); seen.push(shown, asked.length); await wait(60); return [...seen, asked.length];""", status=satellite)
+        self.assertIn('正在恢复出厂设置', waiting)
+        self.assertIn('应该已经完成', over)
+        self.assertNotIn('自动重连', over)
+        self.assertEqual(asked, later)
+        # It may still have begun, or never have got the request.
+        for reply, expected in (("job('leave', 'running')", '正在恢复出厂设置'), (json.dumps(self.QUIET), '没有收到请求'), ("{ ok: false, message: 'x' }", '没有完成')):
+            shown = self.control(f"""router.leave = router.progress = null; await page.start('leave'); await wait(300); router.progress = {reply}; await wait(70); return shown;""", status=satellite)
+            self.assertIn(expected, shown)
+            self.assertNotIn('应该已经完成', shown)
+        # Other actions end in the usual way, however long it takes.
+        self.assertIn('自动重连', self.control("router.scan = router.progress = null; await page.start('scan'); await wait(500); return shown;"))
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
     def test_page_only_starts_what_it_may(self):
         self.assertEqual(self.control("await page.start('scan'); return asked;", readonly=True), [])
         refused = self.control("router.scan = { ok: false, message: '请等它完成' }; await page.start('scan'); return [shown, active.length, asked];")
@@ -3718,6 +3815,14 @@ echo "$pair"''')
                               'restore160': ('60 秒', '30 分钟', '不能保证'), 'leave': ('恢复出厂', '清除')}.items():
             for word in words:
                 self.assertIn(word, ''.join(filter(None, asked[method][3])), method)
+        # A router with its default address must not come up in the LAN of the main router.
+        for method, lines in asked.items():
+            self.assertEqual('网线' in ''.join(filter(None, lines[3])), method in ('add', 'remove', 'forget', 'leave'), method)
+        wired = self.node(f"return ['wired', 'wireless', undefined].map(backhaul => [question('remove', {{ ...{json.dumps(item)}, backhaul }}, {{}}), question('leave', undefined, {{ backhaul }})].map(asked => asked[3].filter(Boolean)))")
+        for backhaul, texts in zip(('wired', 'wireless', None), wired):
+            for lines in texts:
+                self.assertEqual('先拔掉' in lines[0], backhaul == 'wired')
+                self.assertEqual(sum('先拔掉' in line for line in lines), 1)
 
 
 @unittest.skipUnless(shutil.which(UCODE[0]), 'ucode interpreter not found')

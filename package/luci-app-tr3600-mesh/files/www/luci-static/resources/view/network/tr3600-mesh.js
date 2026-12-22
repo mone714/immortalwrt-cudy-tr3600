@@ -245,12 +245,23 @@ function advance(view, progress, now) {
 // How long a reset may take: longer than the time limit of the job, and after its end until this router is off.
 const RESET = 360000, SHUTDOWN = 60000;
 
+const NEVER_DONE = '等了很久仍没有完成，请重试。';
+
+// The view when nobody has answered until the end of that time.
+const resetOver = view => ({ ...view, leaving: null, pending: null, unsure: false, lost: false, over: true, note: { kind: 'info', text: JOBS.leave.done } });
+
+// The view when a look has failed. If the reply to "leave" was lost as well, nothing tells whether it has begun.
+function advanceLost(view, answered, now) {
+	if (view.pending !== 'leave' || !view.unsure || now - view.since < RESET) return { ...view, lost: true };
+	return answered ? { ...view, pending: null, unsure: false, lost: true, note: { kind: 'error', text: failure(JOBS.leave.failed, NEVER_DONE) } } : resetOver(view);
+}
+
 // The view while this router resets itself. "progress" and "status" are null if it did not answer.
 // That alone proves nothing, as an answer may get lost, but nobody can ask any more once it is done.
 function advanceLeaving(view, progress, status, now) {
 	const failed = message => ({ ...view, leaving: null, seen: job.id || view.seen, refresh: true, note: { kind: 'error', text: failure(JOBS.leave.failed, message) } });
 	const job = (progress && progress.ok && progress.job) || {}, mine = job.method === 'leave';
-	const leaving = { ...view.leaving, silent: !progress };
+	const leaving = { ...view.leaving };
 	if (progress && progress.ok) {
 		if (mine && job.state === 'failed') return failed(job.message);
 		if (mine && job.state === 'done') leaving.done = leaving.done || now;
@@ -259,15 +270,19 @@ function advanceLeaving(view, progress, status, now) {
 		if (leaving.done && now - leaving.done >= SHUTDOWN) return failed('本机没有重新启动，仍是子路由，请重试。');
 	}
 	if (now - leaving.since < RESET) return { ...view, leaving };
-	return leaving.silent ? { ...view, leaving: null, over: true, note: { kind: 'info', text: JOBS.leave.done } } : failed('等了很久仍没有完成，请重试。');
+	return progress ? failed(NEVER_DONE) : resetOver(view);
 }
 
 // The view when somebody has started something.
-const begin = (view, method) => ({ ...view, pending: method, unsure: false, blind: false, accepted: null, note: null, pair: null, watched: false, routers: method === 'scan' ? null : view.routers });
+const begin = (view, method, now) => ({ ...view, pending: method, since: now, unsure: false, blind: false, accepted: null, note: null, pair: null, watched: false, routers: method === 'scan' ? null : view.routers });
+
+// A router that was reset has its default address again, which this LAN may use too.
+const CABLE = '恢复出厂后它会改用默认地址，如果仍用网线连着主路由，可能与主路由的地址冲突，使整个网络时断时续';
 
 // What to confirm before something starts: [title, button, dangerous, lines].
 function question(method, item, status) {
 	const name = item && (item.name || item.id), last = status && (status.satellites || []).length === 1;
+	const wired = (method === 'leave' ? status : item) || {}, cabled = wired.backhaul === 'wired';
 	switch (method) {
 	case 'add':
 		return ['添加子路由', '开始添加', false, [
@@ -279,14 +294,17 @@ function question(method, item, status) {
 		return ['重启子路由', '重启', false, [`${name} 将重启，连接在它上面的设备会断网约 2 分钟。`]];
 	case 'remove':
 		return ['移除子路由', '移除并恢复出厂', true, [
+			cabled && `${name} 现在用网线连接。请先拔掉两台路由器之间的网线，等它改用无线并显示在线，再点“移除”。${CABLE}。`,
+			cabled && '如果拔掉网线后它一直离线，请改用“忘记”，再按它的复位键恢复出厂，重新添加完成前不要插回网线。',
 			`${name} 将退出组网并恢复出厂设置，它上面的所有设置都会清除，连接在它上面的设备会断开。`,
+			!cabled && `如果两台路由器之间插着网线，请先拔掉。${CABLE}。`,
 			'它必须在线才能移除。之后可以重新搜索并添加。',
 			last && '这是最后一台子路由，移除后本机的 Wi-Fi 会断开几秒。']];
 	case 'forget':
 		return ['忘记子路由', '忘记', true, [
 			`只把 ${name} 从本机的列表中删除，不会改动那台路由器。`,
 			'如果它其实还在运行，它可能仍然连着本机的网络，但不再同步设置。要让它真正退出，请等它在线后用“移除”。',
-			'如果已经联系不上它，请按它的复位键恢复出厂。',
+			`如果已经联系不上它，请先拔掉两台路由器之间的网线，再按它的复位键恢复出厂。${CABLE}。`,
 			last && '这是列表里最后一台子路由，删除后本机的 Wi-Fi 会断开几秒。']];
 	case 'restore160':
 		return ['恢复 5G 设置', '现在恢复', false, [
@@ -295,7 +313,10 @@ function question(method, item, status) {
 			'如果检测时又发现雷达，5G 会再次更换信道，不能保证一定恢复成功。']];
 	case 'leave':
 		return ['退出组网', '恢复出厂并退出', true, [
+			cabled && `本机现在用网线连接。请先拔掉两台路由器之间的网线。${CABLE.replace('它', '本机')}。`,
 			'本机将恢复出厂设置并重启，所有设置都会清除，连接在它上面的设备会断开。',
+			!cabled && `如果两台路由器之间插着网线，请先拔掉。${CABLE.replace('它', '本机')}。`,
+			'拔掉网线后如果打不开这个页面，按本机的复位键恢复出厂，效果相同。',
 			'之后它不再提供现在的 Wi-Fi。要再次使用，请在主路由上重新添加。']];
 	}
 	return null;
@@ -329,9 +350,11 @@ function control(calls, clock, readonly, draw) {
 		// An answer from before the last action says nothing any more.
 		const now = started, late = () => now !== started;
 		if (shown.leaving) return lookLeaving(late);
+		let answered = false;
 		try {
 			const progress = await calls.progress();
 			if (late()) return;
+			answered = true;
 			if (!progress.ok) throw new Error(progress.message);
 			learn(progress);
 			if ((all || shown.refresh) && !shown.leaving) {
@@ -341,7 +364,7 @@ function control(calls, clock, readonly, draw) {
 			}
 		} catch (error) {
 			if (late()) return;
-			shown = { ...shown, lost: true };
+			shown = advanceLost(shown, answered, clock());
 		}
 		redraw();
 	};
@@ -363,7 +386,7 @@ function control(calls, clock, readonly, draw) {
 			if (calling || isLocked(shown)) return;
 			calling = true;
 			started++;
-			shown = begin(shown, method);
+			shown = begin(shown, method, clock());
 			redraw();
 			try {
 				const reply = method === 'add' ? await calls.add(item.bssid) : ['reboot', 'remove', 'forget'].includes(method) ? await calls[method](item.id) : await calls[method]();

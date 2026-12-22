@@ -196,7 +196,7 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 
 **只有网线能到主路由时 [源码]**：客户端状态为 `SCANNING`、`DISCONNECTED`、`AUTHENTICATING` 时，`wpa_supplicant.uc` `iface_hostapd_notify` 通知 hostapd 停止 AP，没有时限；只有 `COMPLETED`（跟随信道）、`INACTIVE`、`INTERFACE_DISABLED` 才启动。主路由的 5G 收不到或关着时，子路由的 5G 就一直不开。所以 `satellite_backhaul` 在两分钟内一直没连上、而主路由一直能到达时停用客户端：
 
-- 只暂存 `wireless.mesh_bh_sta.disabled=1`，再 `wifi reload`。netifd 读得到暂存的值，重启后消失；`satellite_apply` 提交时去掉它，提交后重新暂存。
+- 只暂存 `wireless.mesh_bh_sta.disabled=1`，再 `wifi reload`。netifd 读得到暂存的值，重启后消失；`satellite_apply` 提交时去掉它，提交后重新暂存。命令行的 `uci commit wireless`，或插入新的 USB 无线网卡时的 `wifi config`，会把它写进文件；重启后的第一轮和恢复客户端时会删掉并提交，若 `wireless` 里还有别人暂存的更改则只暂存删除。
 - 没有用 `wpa_supplicant.<接口> control` 的 `DISABLE_NETWORK`：那样 AP 也会启动，但 hostapd 的配置里留着上次跟随的信道和频宽（`ucode.c` `uc_hostapd_iface_start` 直接改 `conf`）。去掉客户端则 `channel_follow` 改变，`radio_reload_class` 返回 `restart`，按子路由自己的设置重建。
 - 2.4G 的设置没变，netifd 不动它（`wireless-device.uc` `update`）。
 - 首次启动时 5G 的信道是第一个可用信道，即 36，80 MHz（`mac80211.uc`、`wifi-detect.uc`）。信道 `auto` 时 hostapd 自己选（编入了 ACS）。国家为 CN、US、多数 ETSI 国家或未设置时直接可用；AM、BH、EC、TG 要先做 CAC；BD、BO、BZ、NG、PK、DZ、YE 不允许 36，CU 不允许在 36 上开 AP，CF、GU、KP、KR、SV、WS 在 36 上不到 80 MHz，这些国家要在子路由上自己改信道或频宽，否则 5G 可能仍不开。`apply` 不改信道和频宽。
@@ -216,7 +216,7 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 - BusyBox 的 `timeout` 在命令结束后还留一个监视进程约 1 秒，并继承文件描述符（包括 `flock` 的锁）；在镜像的根文件系统里实测。
 - **[源码]** 本仓库有 `98-tr3600-feeds` 和 `99-tr3600`，后者写入 `system.@imm_init[0].tr3600_doh=1`。`95-tr3600-mesh` 排在它们之前，判断成立。不能用“没有 `imm_init` 节”判断，因为 11、30、90 号脚本可能已经创建它。
 - **补充条件**：从官方 ImmortalWrt 保留配置刷来、又没设密码时，也没有 `tr3600_doh`，会误判为全新。再要求 `system.@imm_init[0].lang` 不存在（它由 `99-default-settings` 写入）。
-- **[源码]** 子路由应停用（存在才处理）：`openclash`、`tr3600-failover`、`quickstart`、`startdhns`、`ddns`、`adguardhome`、`https-dns-proxy`、`tailscale`、`tailscale-settings`、`zerotier`、`odhcpd`。`startdhns` 会随网络变化再次启动 `quickstart`，必须一起停；接口 hotplug `21-startdhns` 只对 `wan` 和 `planb` 动作。
+- **[源码]** 子路由应停用（存在才处理）：`openclash`、`tr3600-failover`、`quickstart`、`startdhns`、`ddns`、`adguardhome`、`https-dns-proxy`、`tailscale`、`tailscale-settings`、`zerotier`、`odhcpd`。`startdhns` 会随网络变化再次启动 `quickstart`，必须一起停；接口 hotplug `21-startdhns` 只对 `wan` 和 `planb` 动作。只停用还不够：打开网络向导等页面会启动 `quickstart`，而 `network.lan.proto=dhcp` 时 `idle-exit.sh` 认为它一直有事可做，不再退出。`idle-exit.sh` 看的是 `quickstart.main.disableDHNS`，程序本身不认这个名字，只认 `disable_dhns`（在镜像的根文件系统里实测：`quickstart uciChange` 只在后者为 1 时返回 501），所以两个都设为 1。新镜像可能带来旧镜像没有的服务，因此 `95-tr3600-mesh` 在子路由上再停用一遍。
 
 ## 8. 升级与恢复出厂
 
@@ -235,7 +235,7 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 5. **RSTP**：两台开 `stp`，`logread | grep -i stp` 确认 ustpd 接管。连上网线：子路由无线回程口的 `brport/state` 应为 4。拔线，用连续 ping 记录中断时间。再测普通终端插线多久可用，并在硬件分载开启时重复。
 6. **后台雷达**：两台运行 `iw phy | grep RADAR_BACKGROUND`。预期 TR3000 没有；TR3600 待定。mesh 不设 `background_radar`，结果只影响用户自己开它的情况。
 7. **DFS**：国家设为当地允许且需要 DFS 的，信道 100、160 MHz。记录主路由 CAC 时长、子路由 5G AP 何时出现。再写 `radar_trigger`，用 `ubus subscribe hostapd.<接口>` 记录事件、新信道和中断时间；在 `status` 为 `DFS` 时运行带 `force` 的 `switch_chan`，确认几秒内在 36 恢复，并记录子路由多久后重新连上。组网后再触发一次，确认由 `radar` 服务自动完成，`status` 里 `downgraded` 为真；30 分钟内 `restore160` 应被拒绝，之后应回到 160 MHz。再触发一次并在降频期间移除最后一台子路由，确认 5G 自己回到 160 MHz（雷达后 30 分钟内 hostapd 可能改用另一段 160 MHz）。若检查 6 有后台雷达：手动设 `background_radar 1`，在这个国家和 160 MHz 下重启一次，确认 5G 是否如第 6 节所说起不来，然后删掉该选项。
-8. **恢复出厂**：在子路由执行 `firstboot -y; reboot`，确认回到初始化状态。
+8. **恢复出厂**：先拔掉两台之间的网线，再在子路由执行 `firstboot -y; reboot`，确认回到初始化状态。
 9. **替换夹具**：用真实输出替换 `tests/fixtures/mesh/` 的合成文件，MAC 换成占位符，SSID 和会话 ID 换成虚构值。
 10. 用备份 `sysupgrade -r` 还原两台，确认网络恢复。
 11. **设置变化后重新连上**：依次改主路由的 5G 信道（子路由的国家允许的）和 LAN 地址，确认只有无线回程的子路由重新在线并同步：改信道后几分钟内，改 LAN 地址后约 8 分钟（180 秒没有联系，再加三分钟没有回应，之后才重新申请地址）。

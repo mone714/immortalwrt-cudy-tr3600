@@ -87,7 +87,7 @@ job_run() {
 	cat "$MESH_RUN/job.err" >&2
 	message=$(job_message "$MESH_RUN/job.err")
 	if [ "$state" = failed ] && [ $(($(fresh_uptime) - started)) -ge $JOB_LIMIT ]; then
-		message='操作超过 5 分钟没有完成，已停止。它可能已经完成了一部分，请先看看当前状态，再决定是否重试'
+		message='操作超过 5 分钟没有完成，已停止。它可能已经完成了一部分，请先看看当前状态，再决定是否重试。如仍有异常，请重启路由器'
 	elif [ "$state" = failed ]; then
 		message=${message:-操作没有成功，原因见系统日志}
 	elif [ "$method" = scan ]; then

@@ -36,9 +36,20 @@ main_line() {
 # main_random <bytes>: as hexadecimal digits.
 main_random() { head -c "$1" /dev/urandom | hexdump -v -e '/1 "%02x"'; }
 
+# Does it give out addresses in the LAN? Like dnsmasq of this image, which takes a
+# missing dhcpv4 for "disabled". The default settings have "server".
+main_serves() {
+	local section
+	for section in $(mesh_sections dhcp dhcp); do
+		[ "$(uci -q get "dhcp.$section.interface")" = lan ] && [ "$(main_switch "dhcp.$section.ignore")" = 0 ] || continue
+		case "$(uci -q get "dhcp.$section.dhcpv4")" in ''|disabled) ;; *) return 0 ;; esac
+	done
+	return 1
+}
+
 # Can this router lead a mesh?
 main_eligible() {
-	[ "$(uci -q get network.lan.proto)" = static ] && [ "$(main_switch dhcp.lan.ignore)" = 0 ] ||
+	[ "$(uci -q get network.lan.proto)" = static ] && main_serves ||
 		main_fail '主路由需工作在路由模式并分配地址才能组网'
 }
 
@@ -508,7 +519,7 @@ main_pair_steps() {
 	main_reason='配对 Wi-Fi 没有启动，请检查 5G 设置后重试'
 	main_wait_ifname && ubus call "hostapd.$ifname" wps_start >/dev/null || return 1
 	main_note pairing '正在等待子路由连接，最长约 3 分钟'
-	main_reason='子路由没有响应，请确认它已通电、在附近且没有登录过，然后重试'
+	main_reason='子路由没有响应，请确认它已通电、在附近且没有登录过，然后重试。如果它已经开始加入，会自动恢复出厂，请约 7 分钟后再搜索'
 	main_wait_lease "$token" || return 1
 	# Before the settings: from then on it may be a satellite that waits for nobody, and
 	# without this nothing would know of it after a power cut.

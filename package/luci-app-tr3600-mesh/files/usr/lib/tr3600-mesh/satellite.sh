@@ -19,6 +19,22 @@ satellite_revert() {
 	return 1
 }
 
+# Keep the services above off, now ("stop") or from the first start of a new image on.
+# The network wizard needs more, as its pages in LuCI start it again: its DHCP helper is
+# for a router that gets the address of its LAN from another one, as this one does, and
+# keeps it running. The program knows the option by one name, its idle-exit.sh by the other.
+satellite_services_off() {
+	local name
+	for name in $SATELLITE_OFF; do
+		[ -x "/etc/init.d/$name" ] || continue
+		"/etc/init.d/$name" disable
+		# One that hangs must not hold up the time limit of joining.
+		[ "$1" != stop ] || timeout 20 "/etc/init.d/$name" stop
+	done >/dev/null 2>&1
+	uci -q get quickstart.main >/dev/null || return 0
+	mesh_set quickstart.main disable_dhns 1 disableDHNS 1 && uci -q commit quickstart || satellite_revert quickstart
+}
+
 # satellite_convert <token> <country>: turn a fresh router into an access point
 # that waits for the credentials of the backhaul. May be run again after it was
 # interrupted. The state comes first, so that from then on a time limit applies, and
@@ -34,11 +50,7 @@ satellite_convert() {
 			{ satellite_revert tr3600_mesh; return 1; }
 	fi
 
-	for name in $SATELLITE_OFF; do
-		[ -x "/etc/init.d/$name" ] || continue
-		"/etc/init.d/$name" disable
-		"/etc/init.d/$name" stop
-	done >/dev/null 2>&1
+	satellite_services_off stop
 
 	# The port first: once wan is gone, nothing tells which one it was.
 	for name in wan wan6; do
@@ -233,18 +245,33 @@ satellite_ports() {
 }
 
 # satellite_client out|back: run the 5 GHz radio without the client of the backhaul, or
-# with it again. Only staged, which netifd reads as well, so a restart undoes it. The
-# radio of 2.4 GHz goes on, as nothing changes there. Fails while settings are applied.
+# with it again. Only staged, which netifd reads as well, so a restart undoes it, unless
+# somebody has saved it with other changes. "back" cleans that up too. The radio of
+# 2.4 GHz goes on, as nothing changes there. Fails while settings are applied.
 satellite_client() {
+	local others
 	mesh_run_dir || return 1
 	( flock -n 9 && ! satellite_pending || exit 1
 		if [ "$1" = out ]; then
 			uci -q set wireless.mesh_bh_sta.disabled=1
 		else
 			uci -q revert wireless.mesh_bh_sta.disabled
-			# Somebody else may have saved it.
-			! uci -q get wireless.mesh_bh_sta.disabled >/dev/null || uci -q delete wireless.mesh_bh_sta.disabled
+			if uci -q get wireless.mesh_bh_sta.disabled >/dev/null; then
+				others=$(uci -q changes wireless)
+				uci -q delete wireless.mesh_bh_sta.disabled
+				# The client comes back in any case, but changes of others are not to be saved.
+				[ -n "$others" ] || uci -q commit wireless
+			fi
+			exit 0
 		fi ) 9> "$MESH_RUN/lock" && wifi reload
+}
+
+# Once after a restart: the client starts with it, whatever was saved. Fails if that has
+# to be tried again.
+satellite_started() {
+	[ ! -e "$MESH_RUN/started" ] || return 0
+	! uci -q get wireless.mesh_bh_sta.disabled >/dev/null || satellite_client back || return 1
+	mesh_run_dir && : > "$MESH_RUN/started"
 }
 
 # While the client of the backhaul looks for the main router, hostapd keeps the access
@@ -261,6 +288,7 @@ satellite_client() {
 # Uses the variables cabled to quiet of satellite_loop.
 satellite_backhaul() {
 	local now ifname radio status port lost=
+	satellite_started || return 0
 	now=$(fresh_uptime)
 	if ifname=$(mesh_ifname mesh_bh_sta); then
 		if iw dev "$ifname" link 2>/dev/null | grep -q '^Connected' || ! { satellite_answered || satellite_asked; }; then
