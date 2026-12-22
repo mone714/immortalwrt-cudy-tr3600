@@ -21,7 +21,7 @@
 
 **两个机型都已经过真机测试**：固件分别刷入 TR3600 v1 和 TR3000 v1（256 MB 版），连续运行一晚，非常稳定。USB 上网卡和有线断网自动切换在两台上都实测通过，两台之间的 Mesh 组网也已实测。
 
-- **TR3600**：还逐项验证过启动、2.5G 网口、2.4G 和 5G Wi‑Fi、首页、风扇控制、中兴 F40 和 F50 Pro 上网，以及 OpenClash 的启动和保存配置。可选的网络加速（WED）还没有上过真机。
+- **TR3600**：还逐项验证过启动、2.5G 网口、2.4G 和 5G Wi‑Fi、首页、风扇控制、中兴 F40 和 F50 Pro 上网。可选的网络加速（WED）还没有上过真机。
 - **TR3000**：还逐项检查过刷入和启动、1G 网口、2.4G 和 5G Wi‑Fi、温度读取、首页和各插件页面。
 
 ## Mesh 组网
@@ -62,7 +62,6 @@ Mesh 默认不编译，要在编译时勾选 `mesh`，**每台路由器都要刷
 | 风扇 | 内核内置 5 档温控，另有可调曲线的控制程序和设置页面 |
 | Wi‑Fi | 修复首次启动后 Wi‑Fi 不开启；修复每次扫描 2.4G 时内核报错；2.4G 和 5G 默认同名 |
 | USB 上网 | 支持中兴 F40、F50 Pro 等上网卡、手机共享和 USB 网卡，有线断网时自动切换 |
-| OpenClash | 修复配置页保存、应用时的报错；自带的 zashboard 和 metacubexd 面板换成两者官方的最新发布版（OpenClash 内置的版本落后约一年）。其余功能和界面与官方发布版相同 |
 | 网络向导 | 网口配置页可以把 USB 网卡和网线口一起用作 WAN |
 | Mesh 组网 | 自有的 Mesh 页面和后台，见 [Mesh 组网](#mesh-组网) |
 | 界面 | 自有的首页和 fuckme 主题，不安装 Argon |
@@ -90,12 +89,9 @@ Mesh 默认不编译，要在编译时勾选 `mesh`，**每台路由器都要刷
 
 | 插件 | 用途 | 参数名 | 默认编译 |
 | --- | --- | --- | --- |
-| OpenClash 0.48.002 | 代理，自带 Meta 内核 1.19.35，面板 zashboard v3.30.0、metacubexd v1.281.0 | `openclash` | 否 |
 | Tailscale | 异地组网 | `tailscale` | 否 |
 | ZeroTier | 异地组网 | `zerotier` | 否 |
-| WireGuard | VPN | `wireguard` | 否 |
 | AdGuard Home | 去广告 | `adguardhome` | 否 |
-| HTTPS DNS 代理 | 加密 DNS | `https_dns_proxy` | 否 |
 | 动态域名（DDNS） | 用域名从外网访问家里，支持 Cloudflare、阿里云、腾讯云 DNSPod 等 | `ddns` | 否 |
 | iStore | 应用商店 | `istore` | **是** |
 | 网络向导 | 网口配置、磁盘阵列、硬盘健康监测 | `quickstart` | 否 |
@@ -108,9 +104,9 @@ Mesh 默认不编译，要在编译时勾选 `mesh`，**每台路由器都要刷
 | **Mesh 组网** | 主路由搜索并添加子路由，有线优先、自动退回无线，见 [Mesh 组网](#mesh-组网) | `mesh` | 否 |
 | 网络加速（WED） | 无线硬件加速，实验性 | `acceleration` | 否 |
 
+- 上表只列常用插件，完整清单以编译时弹出的选项为准。
 - 网络向导离不开 iStore，勾选它会自动带上 iStore。
-- OpenClash、ZeroTier 和 HTTPS DNS 代理开机默认不启用，配置好后自己打开。
-- OpenClash、AdGuard Home 和 HTTPS DNS 代理都会接管 DNS，建议一次只启用一个。
+- ZeroTier 开机默认不启用，配置好后自己打开。
 - 首页“网络连接”里的“动态域名”一行，显示第一个已启用的动态域名：先看本固件的动态域名（DDNS），再看从 iStore 安装的 DDNS-Go 和 AliDDNS。都没有启用时，这一行不显示。
 - 首页、风扇控制（仅 TR3600）、fuckme 主题、防火墙、软件包管理和 ext4、exFAT、FAT、NTFS 硬盘支持固定编入，不用勾选。
 
@@ -161,8 +157,8 @@ Releases 里的固件一直保留，不用登录就能下载；Artifacts 只保�
 装好 [GitHub CLI](https://cli.github.com/) 后，可以在自己仓库的目录里运行：
 
 ```sh
-gh workflow run build.yml -f openclash=true -f quickstart=true         # TR3600
-gh workflow run build-tr3000.yml -f openclash=true -f quickstart=true  # TR3000
+gh workflow run build.yml -f mesh=true -f quickstart=true         # TR3600
+gh workflow run build-tr3000.yml -f mesh=true -f quickstart=true  # TR3000
 gh run watch
 gh run download
 ```
@@ -209,7 +205,7 @@ gh run download
 
 - **风扇**（仅 TR3600）：按“温度—转速”曲线无级调速，可拖动、增删 2–8 个点，内置安静、均衡、强力、全速四种预设，默认均衡。曲线缺失或无效（例如配置文件被清空）时全速运行。“自动测试”会测出最低可转输出和转速范围（约 1–2 分钟，超过 80 °C 自动中止）；测不到转速时可手动试转并记录。达到 90 °C 强制全速；控制程序异常时，内核在 95 °C 强制全速。在一台零售机（R126）上，测速脚 GPIO5 在半速和全速时都没有脉冲，读不到转速；该机的原厂固件也没有启用测速。
 - **USB 上网**：已用中兴 F40 和 F50 Pro 实测，RNDIS、NCM、ECM 三种模式的驱动都已编入，插入后自动成为第二个 WAN，不用选择网卡，有线 WAN 优先；没插过时不会有多余的接口。编入网络向导时，在“网络向导 → 网口配置”的 WAN 行可以同时勾选网线口和 USB 网卡，取消勾选即停用，重新插入也保持停用。也支持手机 USB 共享和 Realtek USB 网卡；U 盘、硬盘等其他 USB 设备不受影响。
-- **断网自动切换**：网线和上网卡同时接着时，有线上游断网（网线没掉、但上不了网）通常 20 秒内自动改用 USB，有线稳定恢复约半分钟后切回（10 分钟内反复断网时，每次要等更久，最长约 5 分钟）；拔掉网线或上网卡时立即走剩下的那条。切换时已有连接会断开重连。上级路由器重启时，要等它真正连上外网才切回有线；使用上网卡期间，路由器自身不再向有线口查询域名，以免断网的上级路由器返回假地址。默认开启，可在“系统 → USB 管理”关闭。探测大陆和境外共 5 个地址，任意一个连通就不算断网。只有网线和上网卡都拿到地址时检测程序才会启动，少一条就退出，U 盘、硬盘、未开启网络共享的手机和 USB 无线网卡都不会触发。平时只有一个常驻的 ping 每 5 秒经有线口问一次，没有回音才全面复核；USB 待命时不发探测流量。系统自带的切换只看网线和地址是否还在，发现不了上游断网。如果在 OpenClash 里绑定了有线网卡（“绑定网络接口”），代理流量不会跟着切换，请保持默认。
+- **断网自动切换**：网线和上网卡同时接着时，有线上游断网（网线没掉、但上不了网）通常 20 秒内自动改用 USB，有线稳定恢复约半分钟后切回（10 分钟内反复断网时，每次要等更久，最长约 5 分钟）；拔掉网线或上网卡时立即走剩下的那条。切换时已有连接会断开重连。上级路由器重启时，要等它真正连上外网才切回有线；使用上网卡期间，路由器自身不再向有线口查询域名，以免断网的上级路由器返回假地址。默认开启，可在“系统 → USB 管理”关闭。一共探测 5 个公共地址，任意一个连通就不算断网。只有网线和上网卡都拿到地址时检测程序才会启动，少一条就退出，U 盘、硬盘、未开启网络共享的手机和 USB 无线网卡都不会触发。平时只有一个常驻的 ping 每 5 秒经有线口问一次，没有回音才全面复核；USB 待命时不发探测流量。系统自带的切换只看网线和地址是否还在，发现不了上游断网。
 - **省电**：编入网络向导时，它的后台在打开页面时才启动，闲置约 10–20 分钟后退出（旁路由模式或设置了设备分组、配额、访问规则时保持运行）。上级路由与本机 LAN 网段重叠时，它仍会自动改 LAN 地址（通常变为 192.168.100.1，之后用新地址登录），但不再支持“外网不通时从 LAN 口自动获取地址”。iPhone 共享和硬盘健康监测接上对应设备才运行。
 - **Mesh 组网**（可选，步骤见[组 Mesh](#组-mesh可选)）：子路由只做扩展的接入点，地址由主路由分配，默认用 5G 无线回程。
   - **会同步**：主路由主 Wi‑Fi 的名称、密码、加密方式、国家代码和管理密码，在线的子路由约 1 分钟内跟着改，离线的上线后补上。主路由关掉 2.4G 时，子路由的 2.4G 仍开着；关掉 5G 时暂停同步。
@@ -228,7 +224,7 @@ gh run download
 ```sh
 python3 scripts/select_features.py                         # 默认组合，机型不变（初始为 TR3600）
 python3 scripts/select_features.py --board tr3000          # 改为编译 TR3000
-python3 scripts/select_features.py --only openclash samba  # 或只选这些
+python3 scripts/select_features.py --only mesh samba  # 或只选这些
 python3 scripts/prepare.py                                 # 拉取源码并生成配置，不编译
 make -C immortalwrt -j"$(nproc)"
 python3 scripts/verify.py                                  # 校验固件并整理到 dist/
@@ -243,7 +239,7 @@ python3 scripts/verify.py                                  # 校验固件并整�
 | `config.seed`、`features.json`、`boards.json` | 固件配置、可选插件清单、支持的机型 |
 | `patches/` | 设备支持和上面列出的修复；`patches/wed/` 仅在为 TR3600 选择“网络加速”时使用 |
 | `files/` | 首次启动设置 |
-| `package/` | 首页、风扇、USB、WED、Mesh 页面，Meta 内核和主题；名称里的 `tr3600` 是历史原因，两个机型共用 |
+| `package/` | 首页、风扇、USB、WED、Mesh 页面和主题等；名称里的 `tr3600` 是历史原因，两个机型共用 |
 | `scripts/` | 选择插件、准备源码、检查隐私、校验固件 |
 | `tests/` | 单元测试：`python3 -m unittest discover -s tests`；断网切换模拟（Linux）：`sudo sh tests/failover.sh` |
 
@@ -251,9 +247,9 @@ python3 scripts/verify.py                                  # 校验固件并整�
 
 **添加机型**：ImmortalWrt 已经支持的 MediaTek Filogic 机型，在 `boards.json` 里添一项，仿照 `build-tr3000.yml` 加一个工作流并登记到 `tests/test_features.py`，再运行 `python3 scripts/select_features.py`；默认名称在 `files/etc/board.d/99-tr3600-names`，首页的温度和网口名称要按硬件核对。
 
-**升级基座**：修改 `sources.json` 里的提交和 `revision`，再运行 `prepare.py`；补丁冲突或配置丢失时它会直接报错。OpenClash 的两个面板在 `sources.json` 的 `dashboards` 里，换版本时连同下载地址和 SHA256 一起改；校验值不符或发布包缺文件时 `prepare.py` 会停下。
+**升级基座**：修改 `sources.json` 里的提交和 `revision`，再运行 `prepare.py`；补丁冲突或配置丢失时它会直接报错。
 
-**提交前检查**：运行 `python3 scripts/audit_source.py`，它会拦下误写进源码的令牌、邮箱、订阅链接和个人路径。
+**提交前检查**：运行 `python3 scripts/audit_source.py`，它会拦下误写进源码的令牌、邮箱等私密信息和个人路径。
 
 ## 致谢
 
