@@ -10,6 +10,9 @@ MAIN_KEY=$MAIN_HOME/id_ed25519
 # restarted while a router is added.
 MAIN_SERVICE=tr3600-mesh-pair
 
+# When adding failed, but the router is in the list and may have the settings.
+MAIN_KEPT='设置可能没有发送完，子路由已留在列表中，稍后会自动同步；若一直离线，请移除后按它的复位键'
+
 main_fail() {
 	echo "$1" >&2
 	return 1
@@ -126,7 +129,7 @@ main_address() {
 # of a host by its address, which may change, so each connection has a list of its own.
 main_connect() {
 	local ip=$1 home status
-	home=$(mktemp -d "$MESH_RUN/ssh.XXXXXX") && mkdir "$home/.ssh" && printf '%s %s\n' "$ip" "$2" > "$home/.ssh/known_hosts" || return 1
+	mesh_run_dir && home=$(mktemp -d "$MESH_RUN/ssh.XXXXXX") && mkdir "$home/.ssh" && printf '%s %s\n' "$ip" "$2" > "$home/.ssh/known_hosts" || return 1
 	shift 2
 	# The timeout of BusyBox leaves a process for a moment, which must not keep the lock of a pairing.
 	HOME=$home timeout 30 dbclient -o BatchMode=yes -i "$MAIN_KEY" "root@$ip" "$@" 9>&-
@@ -149,7 +152,7 @@ main_ssh() {
 main_prove() {
 	local nonce wanted home reply hostkey=
 	nonce=$(main_random 16) && wanted=$(mesh_proof "$nonce" "$(mesh_saved main.backhaul_ssid)" "$(mesh_saved main.backhaul_key)") &&
-		home=$(mktemp -d "$MESH_RUN/ssh.XXXXXX") || return 1
+		mesh_run_dir && home=$(mktemp -d "$MESH_RUN/ssh.XXXXXX") || return 1
 	reply=$(HOME=$home timeout 10 dbclient -y -o BatchMode=yes -i "$MAIN_KEY" "root@$1" "/usr/libexec/tr3600-mesh proof $nonce" </dev/null 9>&-)
 	[ "$reply" != "$wanted" ] || hostkey=$(awk -v ip="$1" '$1 == ip { print $2, $3; exit }' "$home/.ssh/known_hosts")
 	rm -rf "$home"
@@ -173,7 +176,7 @@ main_scan() {
 	ifname=$(mesh_ifname "$(mesh_fronthaul 5g)") || { main_fail '5G Wi-Fi 没有运行，无法搜索'; return 1; }
 	found=$(main_nearby "$ifname") || { main_fail '搜索失败，请稍后重试'; return 1; }
 	# For main_add, which only gets the address.
-	mkdir -p "$MESH_RUN" && printf '%s\n' "$found" > "$MESH_RUN/found.$$" && mv "$MESH_RUN/found.$$" "$MESH_RUN/found"
+	mesh_run_dir && printf '%s\n' "$found" > "$MESH_RUN/found.$$" && mv "$MESH_RUN/found.$$" "$MESH_RUN/found"
 	. /usr/share/libubox/jshn.sh
 	json_init
 	json_add_array routers
@@ -225,7 +228,7 @@ main_form() {
 		sync
 	fi
 	# Until this is gone, all that is staged is from here.
-	: > "$MESH_RUN/forming"
+	mesh_run_dir && : > "$MESH_RUN/forming" || return 1
 	uci -q set wireless.mesh_bh=wifi-iface &&
 		mesh_set wireless.mesh_bh device "$radio" mode ap network lan ssid "$(mesh_saved main.backhaul_ssid)" hidden 1 \
 			encryption psk2 key "$(mesh_saved main.backhaul_key)" multi_ap 1 wds 1 &&
@@ -299,7 +302,7 @@ main_tidy() {
 main_recover() {
 	uci -q get wireless.mesh_pair >/dev/null || [ -e "$MESH_RUN/forming" ] ||
 		{ mesh_saved main.backhaul_ssid >/dev/null && ! mesh_has_satellites; } || return 0
-	mkdir -p "$MESH_RUN"
+	mesh_run_dir || return 1
 	( flock -n 9 && ! main_pairing || exit 0
 		main_tidy ) 9> "$MESH_RUN/pair.lock"
 }
@@ -327,9 +330,16 @@ main_progress() {
 		# While main_add has the lock, procd may not know of the pairing yet.
 		flock -n 9 && ! main_pairing && main_unfinished || exit 0
 		main_tidy
-		main_note failed '添加过程意外中断，请重试'
+		if main_listed; then main_note failed "$MAIN_KEPT"; else main_note failed '添加过程意外中断，请重试'; fi
 	) 9> "$MESH_RUN/pair.lock"
 	cat "$MESH_RUN/pair.json"
+}
+
+# Did the pairing that was killed save its satellite? An older section of the same
+# router does not count, so this compares the time, too.
+main_listed() {
+	local id added
+	read -r id added 2>/dev/null < "$MESH_RUN/adding" && [ -n "$added" ] && [ "$(mesh_saved "$id.added")" = "$added" ]
 }
 
 # Does the page still wait for the end of a pairing?
@@ -368,10 +378,11 @@ main_add() {
 	local LC_ALL=C hex='[0-9a-f][0-9a-f]'
 	case "$1" in $hex:$hex:$hex:$hex:$hex:$hex) ;; *) main_fail '路由器地址无效，请重新搜索'; return 1 ;; esac
 	[ "$(mesh_state)" = standalone ] || { main_fail '本机不是主路由或尚未就绪，不能添加子路由'; return 1; }
-	main_eligible && main_check && mkdir -p "$MESH_RUN" || return 1
+	main_eligible && main_check && mesh_run_dir || return 1
 	(
 		! main_pairing && main_lock && ! main_pairing || { main_fail '正在添加另一台路由器，请等它完成'; exit 1; }
 		main_tidy && main_unstaged || exit 1
+		rm -f "$MESH_RUN/adding"
 		main_note pairing '正在准备回程 Wi-Fi，5G 设备会短暂断开'
 		main_start "$1" ||
 			{ main_note failed '无法开始添加，请重试'; main_fail '无法开始添加，请重试'; exit 1; }
@@ -465,7 +476,7 @@ main_drop() {
 
 # The steps of adding a router. Sets main_reason if one of them fails.
 main_pair_steps() {
-	local id model name token ifname lease hostkey
+	local id model name token ifname lease hostkey added
 	main_reason='没有找到这台路由器，请重新搜索'
 	model=$(main_model "$1") || return 1
 	id=$(echo "$1" | tr -d ':')
@@ -480,11 +491,13 @@ main_pair_steps() {
 	# Before the settings: from then on it may be a satellite that waits for nobody, and
 	# without this nothing would know of it after a power cut.
 	main_reason='无法保存子路由，它将自动恢复，请几分钟后重试'
-	uci -q set "tr3600_mesh.$id=satellite" &&
-		mesh_set "tr3600_mesh.$id" bssid "$1" model "$model" name "$name" mac "${lease% *}" hostkey "$hostkey" added "$(date +%s)" &&
+	added=$(date +%s)
+	# For main_listed, in case this is killed.
+	fresh_note adding "$id $added" && uci -q set "tr3600_mesh.$id=satellite" &&
+		mesh_set "tr3600_mesh.$id" bssid "$1" model "$model" name "$name" mac "${lease% *}" hostkey "$hostkey" added "$added" &&
 		uci -q commit tr3600_mesh || return 1
 	sync
-	main_kept='设置可能没有发送完，子路由已留在列表中，稍后会自动同步；若一直离线，请移除后按它的复位键'
+	main_kept=$MAIN_KEPT
 	main_note provisioning '子路由已连接，正在发送设置'
 	if ! main_provision "$id"; then
 		! main_drop "$id" || main_kept=
@@ -511,7 +524,7 @@ main_pair_end() {
 
 # main_pair <bssid>: the background part of main_add, run by procd.
 main_pair() {
-	mkdir -p "$MESH_RUN" && exec 9> "$MESH_RUN/pair.lock" || return 1
+	mesh_run_dir && exec 9> "$MESH_RUN/pair.lock" || return 1
 	# main_add is about to let go of it.
 	main_lock || { main_fail 'another router is being added'; return 1; }
 	main_added= main_kept= main_sent=

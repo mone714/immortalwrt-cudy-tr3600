@@ -112,7 +112,7 @@ satellite_pair() {
 	# It takes a while until the interface is there, and a reload would end WPS.
 	ifname=$(mesh_ifname mesh_bh_sta) && radio=$(mesh_radio 5g) || return 1
 	[ "$(ubus call network.wireless status 2>/dev/null | jsonfilter -q -e "@.$radio.pending")" = false ] || return 1
-	mkdir -p "$MESH_RUN" && rm -f "$events" && ( umask 077; : > "$events" ) || return 1
+	mesh_run_dir && rm -f "$events" && ( umask 077; : > "$events" ) || return 1
 	ubus -S -t 130 listen wps_credentials > "$events" 2>/dev/null &
 	listener=$!
 	trap 'kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null; rm -f "$events"; exit 143' TERM INT HUP
@@ -182,7 +182,7 @@ satellite_proof() {
 # of them are fine. An access point that has them already reloads nothing.
 satellite_apply() {
 	local payload="$MESH_RUN/payload.$$" keys=/etc/dropbear/authorized_keys.new shadow=/etc/shadow.mesh tries=5 status
-	mkdir -p "$MESH_RUN" || return 1
+	mesh_run_dir || return 1
 	( umask 077; cat > "$payload" ) || { rm -f "$payload"; return 1; }
 	# One at a time. The lock goes away with this process, however it ends.
 	exec 9> "$MESH_RUN/lock"
@@ -337,6 +337,7 @@ satellite_report() {
 # Back to a fresh router. Never for one that is not in a mesh: it would lose the settings of its owner.
 satellite_leave() {
 	case "$(mesh_state)" in joining|satellite) ;; *) satellite_fail 'this router is not in a mesh'; return 1 ;; esac
-	firstboot -y
+	# The main router forgets this one if this succeeds.
+	firstboot -y || { satellite_fail 'the factory reset failed'; return 1; }
 	reboot
 }

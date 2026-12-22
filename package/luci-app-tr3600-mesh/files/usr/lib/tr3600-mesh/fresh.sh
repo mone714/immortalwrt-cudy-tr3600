@@ -152,7 +152,7 @@ fresh_uptime() {
 }
 
 # Replace a note in one step, so that a daemon that is killed leaves no half of it.
-fresh_note() { mkdir -p "$MESH_RUN" && echo "$2" > "$MESH_RUN/$1.new" && mv "$MESH_RUN/$1.new" "$MESH_RUN/$1"; }
+fresh_note() { mesh_run_dir && echo "$2" > "$MESH_RUN/$1.new" && mv "$MESH_RUN/$1.new" "$MESH_RUN/$1"; }
 
 # Whether joining takes too long. The clock is no use for that: it jumps ahead by
 # months once the backhaul gives access to a time server. So the end is noted as an

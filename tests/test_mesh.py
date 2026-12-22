@@ -402,6 +402,13 @@ class MeshShell(unittest.TestCase):
         """Replace a command with these lines of shell; its calls are noted."""
         self.write(f'bin/{name}', FAKE_SHELL + body + '\n', 0o755)
 
+    def restart(self):
+        """What a restart or a power cut leaves: neither staged settings nor anything in /var/run."""
+        shutil.rmtree(self.root / 'var/run')
+        (self.root / 'var/run').mkdir()
+        saved = self.settings()
+        self.write('uci.json', json.dumps({'saved': saved, 'now': saved}))
+
     def configure(self, settings):
         """Add committed settings: {'wireless.radio0': 'wifi-device', 'wireless.radio0.band': '2g'}."""
         store = json.loads((self.root / 'uci.json').read_text(encoding='utf-8'))
@@ -1205,6 +1212,7 @@ class Satellite(MeshShell):
         # After a restart the clock is asked once.
         self.replace(self.ROUTER)
         self.joining(credentials=True)
+        self.restart()
         self.write('epoch', '1700000100\n')
         self.write('proc/uptime', '30.25 9.00\n')
         self.hook('echo 1900000000 > "$MESH_ROOT/epoch"\n[ $now -lt 200 ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
@@ -1214,7 +1222,7 @@ class Satellite(MeshShell):
         self.joining()
         for passed, expired in ((100, False), (400, True), (300, True), (299, False), (-5000, False), (10 ** 8, True)):
             with self.subTest(passed=passed):
-                (self.root / 'var/run/tr3600-mesh/deadline').unlink(missing_ok=True)
+                self.restart()
                 self.write('calls', '')
                 self.write('epoch', f'{1700000000 + passed}\n')
                 self.write('proc/uptime', '40.25 9.00\n')
@@ -1223,7 +1231,7 @@ class Satellite(MeshShell):
                 # A clock that was behind gives a whole new period, but not an endless one.
                 self.assertEqual((self.root / 'var/run/tr3600-mesh/deadline').read_text(), f'{max(0, 340 - max(0, passed))}\n')
         for passed, rounds, resets in ((100, ['listen', 'start'], []), (400, [], [['firstboot', '-y'], ['reboot']])):
-            (self.root / 'var/run/tr3600-mesh/deadline').unlink(missing_ok=True)
+            self.restart()
             self.write('calls', '')
             self.write('epoch', f'{1700000000 + passed}\n')
             self.write('proc/uptime', '40.25 9.00\n')
@@ -1257,6 +1265,7 @@ class Satellite(MeshShell):
 
     def test_power_cut_before_the_router_was_an_access_point(self):
         self.configure({'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000'})
+        self.restart()
         self.assertEqual(self.run_mesh('daemon').returncode, 0)
         self.assertEqual(self.resets(), [['firstboot', '-y'], ['reboot']])
 
@@ -1527,6 +1536,29 @@ esac""")
             self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
             result = self.run_mesh('leave')
             self.assertEqual((result.returncode == 0, self.resets()), (bool(expected), expected))
+
+    def test_a_failed_reset_is_no_success(self):
+        # The main router would forget a satellite that still is one.
+        self.tool('firstboot', 'exit 255')
+        for state in ('satellite', 'joining'):
+            self.write('calls', '')
+            self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
+            result = self.run_mesh('leave')
+            self.assertEqual((result.returncode, self.resets()), (1, [['firstboot', '-y']]))
+            self.assertIn('reset failed', result.stderr)
+        # When the time is over, each daemon that procd starts tries it again.
+        self.joining()
+        self.note('deadline', '1000')
+        self.write('calls', '')
+        for _ in range(2):
+            self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual((self.resets(), self.state()), ([['firstboot', '-y']] * 2, 'joining'))
+
+    def test_apply_after_a_restart(self):
+        self.joining()
+        self.restart()
+        self.assertEqual(self.run_mesh('apply', stdin=self.payload()).returncode, 0)
+        self.assertEqual((self.root / 'var/run/tr3600-mesh').stat().st_mode & 0o777, 0o700)
 
 
 # Answers of the kernel, one step per attempt to scan. Sleeping only leaves a note.
@@ -1872,16 +1904,17 @@ class Main(MeshShell):
             with self.subTest(signal=name):
                 self.replace(self.ROUTER)
                 self.write('tmp/dhcp.leases', '')
+                self.write('var/run/tr3600-mesh/found', f'{self.NEW} -50 tr3000\n')
                 self.write('interrupt', name)
                 result = self.execute('-c', code, 'sh', 'pair', self.NEW)
                 self.assertEqual(result.returncode, {'TERM': 143, 'KILL': -9}[name])
                 (self.root / 'interrupt').unlink()
-                if name == 'TERM':
-                    self.assertEqual(self.progress()['stage'], 'failed')
-                    self.assertIn('列表', self.progress()['message'])
-                    self.nothing_left()
-                # Staged changes do not survive a restart.
-                self.replace(self.settings())
+                # The page tells the same, whoever has to notice.
+                shown = json.loads(self.run_mesh('progress').stdout)
+                self.assertEqual(shown['stage'], 'failed')
+                self.assertIn('已留在列表中，稍后会自动同步', shown['message'])
+                self.nothing_left()
+                self.restart()
                 self.assertEqual(self.execute('-c', start).stdout, 'daemon\nradar\n')
                 after = self.settings()
                 self.assertEqual((after['wireless.mesh_bh.mode'], after[f'tr3600_mesh.{self.ID}'], after[f'tr3600_mesh.{self.ID}.name']), ('ap', 'satellite', self.NAME))
@@ -1890,6 +1923,25 @@ class Main(MeshShell):
                 result = self.main('main_payload "$1" | main_ssh "$1" "tr3600-mesh apply"', self.ID)
                 self.assertEqual(result.stdout, f'ok {hashlib.md5(sent.encode()).hexdigest()}\n')
                 self.assertNotIn('leave', str(self.calls('dbclient')))
+
+    def test_a_killed_pairing_tells_whether_the_router_is_in_the_list(self):
+        code = f'echo $$ > "$MESH_ROOT/main"\n. "{self.root}/usr/libexec/tr3600-mesh"'
+        kill = 'kill -KILL "$(cat "$MESH_ROOT/main")"'
+        old = {**self.FORMED, **self.SATELLITE, 'wireless.mesh_bh': 'wifi-iface', f'tr3600_mesh.{self.ID}.added': '1600000000'}
+        saved = f'''perl -0777 -ne 'exit !/"saved": \\{{[^}}]*"tr3600_mesh.{self.ID}.hostkey"/' "$MESH_ROOT/uci.json" && '''
+        # While it waits for the router, which may have been a satellite before; and right after the commit.
+        for before, tool, body, listed in (({}, 'sleep', kill, False), (old, 'sleep', kill, False), ({}, 'sync', saved + kill, True)):
+            with self.subTest(tool=tool, again=bool(before)):
+                self.replace({**self.ROUTER, **before})
+                self.write('tmp/dhcp.leases', '')
+                self.assertEqual(self.run_mesh('add', self.NEW).returncode, 0)
+                self.tool(tool, body)
+                self.assertEqual(self.execute('-c', code, 'sh', 'pair', self.NEW).returncode, -9)
+                self.tool('sleep', SLEEP)
+                self.tool('sync')
+                shown = json.loads(self.run_mesh('progress').stdout)
+                self.assertEqual((shown['stage'], '已留在列表中' in shown['message'], '请重试' in shown['message']), ('failed', listed, not listed))
+                self.nothing_left()
 
     def test_only_the_router_that_did_wps_gets_the_settings(self):
         liar = '192.168.1.66'
@@ -1943,6 +1995,7 @@ class Main(MeshShell):
                    'network.cfg010f15.priority': '4096', 'wireless.default_radio0.ieee80211k': '1', 'wireless.default_radio1.bss_transition': '1'}
         pair = {'wireless.mesh_pair': 'wifi-iface', 'wireless.mesh_pair.mode': 'ap'}
         self.replace({**self.ROUTER, **self.FORMED, **old, **changed, **pair})
+        self.restart()
         start = f'procd_open_instance() {{ echo "$1"; }}; procd_set_param() {{ :; }}; procd_close_instance() {{ :; }}\n. "{self.root}/etc/init.d/tr3600-mesh"\nstart_service'
         # Not while a router is being added.
         self.answer({'service list': {'tr3600-mesh-pair': {'instances': {'pair': {'running': True}}}}})
@@ -2023,6 +2076,16 @@ class Main(MeshShell):
         self.assertFalse((self.root / 'sent').exists())
         self.assertEqual([call for call in self.calls('dbclient')[2:] if '-y' in call], [])
         self.assertEqual(list((self.root / 'var/run/tr3600-mesh').glob('ssh*')), [])
+
+    def test_a_satellite_is_reached_after_a_restart(self):
+        self.configure({**self.FORMED, **self.SATELLITE, f'tr3600_mesh.{self.ID}.hostkey': 'ssh-ed25519 AAAAhost'})
+        for code in ('main_ssh "$1" report', 'main_prove "$2"'):
+            with self.subTest(code=code):
+                self.restart()
+                self.write('tmp/dhcp.leases', f'1 {self.LEASED} {self.IP} * *\n')
+                result = self.main(code, self.ID, self.IP)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual((self.root / 'var/run/tr3600-mesh').stat().st_mode & 0o777, 0o700)
 
     def test_address_from_the_leases(self):
         self.configure(self.SATELLITE)

@@ -3,6 +3,10 @@
 # Notes that are only of use until the next restart.
 MESH_RUN=/var/run/tr3600-mesh
 
+# So whoever writes there makes the folder first: any script may be the first after a
+# restart. It is not for others, as credentials pass through it.
+mesh_run_dir() { [ -d "$MESH_RUN" ] || mkdir -p -m 0700 "$MESH_RUN"; }
+
 # The vendor element that carries a payload, as hostapd takes it. The scan drops
 # everything but printable ASCII, so nothing else may be sent.
 mesh_ie_hex() {
