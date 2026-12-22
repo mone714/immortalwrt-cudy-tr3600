@@ -191,7 +191,7 @@ default_metric() {
 enabled() { managed && [ "$(uci -q get network.usbwan.disabled)" != 1 ]; }
 # A USB network card has appeared: make it a second WAN. Later ones of another
 # name (eth2, usb0, ...) take its place once it is gone, unless a device was
-# chosen on the USB page. A line that was turned off stays off.
+# chosen on the USB page of an earlier version. A line turned off stays off.
 auto() {
     local current result
     is_usb_net "$1" && [ "$(uci -q get network.lan)" = interface ] || return 0
@@ -251,16 +251,25 @@ choose() {
         apply configure "$device" "$(default_metric)" 1
     fi
 }
-change() {
-    local input device= metric=
-    IFS= read -r input
-    json_load "$input" || { reply 0 '请求格式错误'; return; }
-    if [ "$1" = configure ]; then
-        json_get_var device device
-        json_get_var metric metric
-    fi
+# The card to use: the one of the settings, or the first free one if that is gone.
+card() {
+    local d device=
+    managed && device=$(uci -q get network.usbwan.device)
+    for d in "$device" $(ls /sys/class/net); do
+        is_usb_net "$d" && device_free "$d" && { echo "$d"; return 0; }
+    done
+    return 1
+}
+# Turn the USB line on, or connect it again.
+enable() {
+    local device
     lock 3 || { reply 0 "$BUSY"; return; }
-    apply "$1" "$device" "$metric" 0
+    device=$(card) || { reply 0 '没有可用的 USB 网卡，请先连接设备并开启 USB 共享，或补齐驱动。'; return; }
+    if managed; then apply reconnect "$device"; else apply configure "$device" "$(default_metric)" 1; fi
+}
+disable() {
+    lock 3 || { reply 0 "$BUSY"; return; }
+    apply disable
 }
 # With the lock held: apply configure|disable|reconnect [device] [metric] [follow other names]
 apply() {
@@ -336,7 +345,7 @@ EOF
     elif [ "$method" = disable ]; then
         uci set network.usbwan.disabled=1 || { reply 0 '无法停用 USB 接口。'; return; }
     else
-        uci set network.usbwan.device="$device" && uci set network.usbwan.disabled=0 || { reply 0 '无法启用 USB 接口。'; return; }
+        uci set network.usbwan.device="$device" && uci set network.usbwan.usb_auto=1 && uci set network.usbwan.disabled=0 || { reply 0 '无法启用 USB 接口。'; return; }
     fi
     if ! fw4 check >/tmp/tr3600-usb-fwcheck.log 2>&1; then
         uci revert network; uci revert firewall
@@ -363,10 +372,11 @@ EOF
 }
 case "$1" in
     auto) auto "$2";;
-    list) echo '{"status":{},"configure":{"device":"","metric":""},"disable":{},"reconnect":{},"ports":{},"choose":{"device":""},"failover":{"enabled":true}}';;
+    list) echo '{"status":{},"enable":{},"disable":{},"ports":{},"choose":{"device":""},"failover":{"enabled":true}}';;
     call) case "$2" in
         status) status;;
-        configure|disable|reconnect) change "$2";;
+        enable) enable;;
+        disable) disable;;
         failover) failover;;
         ports) ports;;
         choose) choose;;

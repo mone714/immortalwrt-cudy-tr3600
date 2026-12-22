@@ -211,10 +211,22 @@ class Theme(unittest.TestCase):
 
 class UsbAutoFollow(unittest.TestCase):
     def follow(self, device, names, **options):
+        return self.run_helper(['auto', device], names, options)[0]['network.usbwan.device']
+
+    def enable(self, names, managed=True, **options):
+        """What the button on the USB page asks for."""
+        replaced = ('case "$1" in\n    auto)', 'reply() { echo refused; }; apply() { echo "$@"; }\ncase "$1" in\n    auto)')
+        return self.run_helper(['call', 'enable'], names, options, managed, replaced)[1].split()
+
+    def run_helper(self, args, names, options, managed=True, replaced=('', '')):
         script = (ROOT / 'package/luci-app-tr3600-usb/files/usr/libexec/rpcd/tr3600.usb').read_text()
         data = {'network.lan': 'interface', 'network.usbwan': 'interface', 'network.usbwan.usb_manager': '1',
                 'network.usbwan.usb_auto': '1', 'network.usbwan.device': 'eth2'}
+        if not managed:
+            data = {'network.lan': 'interface'}
         data.update({'network.' + name.replace('__', '.'): value for name, value in options.items()})
+        self.assertIn(replaced[0], script)
+        script = script.replace(*replaced) if replaced[0] else script
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             for name in names:
@@ -232,9 +244,9 @@ class UsbAutoFollow(unittest.TestCase):
                       .replace('. /usr/share/libubox/jshn.sh', ':')
                       .replace('/sys/class/net', str(root / 'net')).replace('/var/lock', str(root / 'lock'))
                       .replace('/var/run', str(root / 'lock')))
-            subprocess.run(['sh', '-c', script, 'tr3600.usb', 'auto', device], check=True, env={
+            done = subprocess.run(['sh', '-c', script, 'tr3600.usb', *args], check=True, capture_output=True, text=True, env={
                 **os.environ, 'PATH': str(root / 'bin') + ':' + os.environ['PATH'], 'STORE': str(root / 'store')})
-            return json.loads((root / 'store').read_text())['network.usbwan.device']
+            return json.loads((root / 'store').read_text()), done.stdout
 
     def test_follows_the_name_the_modem_really_gets(self):
         self.assertEqual(self.follow('usb0', ['eth0', 'eth1', 'usb0']), 'usb0')
@@ -251,6 +263,24 @@ class UsbAutoFollow(unittest.TestCase):
     def test_respects_manual_choice_and_other_interfaces(self):
         self.assertEqual(self.follow('usb0', ['usb0'], usbwan__usb_auto='0'), 'eth2')
         self.assertEqual(self.follow('usb0', ['usb0'], modem='interface', modem__device='usb0'), 'eth2')
+
+    def test_the_page_needs_no_choice_of_a_card(self):
+        self.assertEqual(self.enable(['eth0', 'eth2', 'usb0']), ['reconnect', 'eth2'])
+        self.assertEqual(self.enable(['eth0', 'eth2', 'usb0'], usbwan__device='usb0'), ['reconnect', 'usb0'])
+        self.assertEqual(self.enable(['eth0', 'usb0']), ['reconnect', 'usb0'])
+        self.assertEqual(self.enable(['eth0', 'eth1', 'usb0'], managed=False), ['configure', 'usb0', '200', '1'])
+        self.assertEqual(self.enable(['eth2', 'usb0'], managed=False, br__ports='eth2'), ['configure', 'usb0', '200', '1'])
+        self.assertEqual(self.enable(['eth0', 'eth1']), ['refused'])
+        self.assertEqual(self.enable(['usb0'], br__ports='usb0'), ['refused'])
+
+    def test_the_page_calls_what_the_helper_offers_and_the_rights_allow(self):
+        root = ROOT / 'package/luci-app-tr3600-usb/files'
+        page = (root / 'www/luci-static/resources/view/system/tr3600-usb.js').read_text()
+        rights = json.loads((root / 'usr/share/rpcd/acl.d/luci-app-tr3600-usb.json').read_text())['luci-app-tr3600-usb']
+        called = set(re.findall(r"object: 'tr3600\.usb', method: '(\w+)'", page))
+        self.assertEqual(called, {*rights['read']['ubus']['tr3600.usb'], *rights['write']['ubus']['tr3600.usb']})
+        offered = json.loads(re.search(r"list\) echo '(.*)';;", (root / 'usr/libexec/rpcd/tr3600.usb').read_text())[1])
+        self.assertLessEqual(called, set(offered))
 
 
 class FailoverService(unittest.TestCase):

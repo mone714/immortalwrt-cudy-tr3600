@@ -5,9 +5,8 @@
 'require ui';
 
 var getStatus = rpc.declare({ object: 'tr3600.usb', method: 'status', expect: { '': {} } });
-var configure = rpc.declare({ object: 'tr3600.usb', method: 'configure', params: ['device', 'metric'], expect: { '': {} } });
+var enable = rpc.declare({ object: 'tr3600.usb', method: 'enable', expect: { '': {} } });
 var disable = rpc.declare({ object: 'tr3600.usb', method: 'disable', expect: { '': {} } });
-var reconnect = rpc.declare({ object: 'tr3600.usb', method: 'reconnect', expect: { '': {} } });
 var setFailover = rpc.declare({ object: 'tr3600.usb', method: 'failover', params: ['enabled'], expect: { '': {} } });
 
 var failoverStates = {
@@ -41,8 +40,6 @@ return view.extend({
 		var devices = E('div'), disks = E('div'), support = E('div'), wan = E('div');
 		var freshness = E('p', { 'class': 'cbi-section-description' });
 		var notice = E('p');
-		var select = E('select', { 'class': 'cbi-input-select', 'aria-label': 'USB 网络设备' });
-		var metric = E('input', { 'class': 'cbi-input-text', type: 'number', min: 100, max: 900, value: data.wan.metric || '200', 'aria-label': 'USB 路由优先级' });
 		var apply = E('button', { 'class': 'cbi-button cbi-button-apply', type: 'button' }, '启用 USB 上网');
 		var off = E('button', { 'class': 'cbi-button cbi-button-neutral', type: 'button' }, '停用 USB 上网');
 		var retry = E('button', { 'class': 'cbi-button cbi-button-neutral', type: 'button' }, '重新连接');
@@ -51,11 +48,12 @@ return view.extend({
 		var row = function(label, content) {
 			return E('div', { 'class': 'cbi-value' }, [E('label', { 'class': 'cbi-value-title' }, label), E('div', { 'class': 'cbi-value-field' }, content)]);
 		};
-		var eligible = function(d) { return !d.owner || d.owner === 'usbwan'; };
+		var enabled = function() { return state.wan.configured && state.wan.disabled !== '1'; };
+		var usable = function() { return state.networks.some(function(d) { return !d.owner || d.owner === 'usbwan'; }); };
 		var buttons = function() {
-			apply.disabled = busy || !state.networks.some(function(d) { return d.device === select.value && eligible(d); });
-			off.disabled = busy || !state.wan.configured || state.wan.disabled === '1';
-			retry.disabled = busy || !state.wan.configured || !state.networks.some(function(d) { return d.device === state.wan.device && eligible(d); });
+			apply.disabled = busy || enabled() || !usable();
+			off.disabled = busy || !enabled();
+			retry.disabled = busy || !enabled() || !usable();
 			refresh.disabled = busy;
 			toggle.disabled = busy;
 		};
@@ -70,18 +68,15 @@ return view.extend({
 			support.replaceChildren(table(['功能', '驱动状态', '对应软件包'], d.support.map(function(x) {
 				return [x.name, x.available ? '内核驱动可用' : '缺少内核驱动', x.packages];
 			}), '暂无信息'));
-			var chosen = select.value || d.wan.device;
-			select.replaceChildren.apply(select, d.networks.length ? d.networks.map(function(x) {
-				return E('option', { value: x.device, disabled: !eligible(x) }, x.device + ' · ' + (x.driver || 'USB 网卡') + (eligible(x) ? '' : '（已用于 ' + x.owner + '）'));
-			}) : [E('option', { value: '' }, '尚未检测到 USB 网卡')]);
-			if (d.networks.some(function(x) { return x.device === chosen; })) select.value = chosen;
 			wan.replaceChildren(
 				row('USB 上网状态', !d.wan.configured ? '未配置' : d.wan.disabled === '1' ? '已停用' : d.wan.up ? '已连接' : '等待设备 / DHCP 地址'),
 				row('当前 USB 接口', d.wan.device || '—'), row('IPv4 地址', d.wan.address || '—')
 			);
 			failover.replaceChildren(row('断网自动切换', !d.failover.enabled ? '已关闭' : failoverStates[d.failover.state] || '待命，有线和 USB 都接通后才开始检测'));
 			toggle.textContent = d.failover.enabled ? '关闭自动切换' : '开启自动切换';
-			notice.textContent = d.networks.length ? '检测到 USB 网络设备。可作为 DHCP 上网出口，数字越大优先级越低。' : '当前没有可配置的 USB 网卡。Android 请开启“USB 网络共享”；iPhone 请开启“个人热点”并信任此设备。若仍未出现网卡，需要先补齐驱动。';
+			notice.textContent = !d.networks.length ? '当前没有检测到 USB 网卡。Android 请开启“USB 网络共享”；iPhone 请开启“个人热点”并信任此设备。若仍未出现网卡，需要先补齐驱动。'
+				: !usable() ? '检测到的 USB 网卡已用于其他接口或网桥，请到接口设置里处理。'
+				: 'USB 网卡插入后自动成为第二条上网线路，有线优先，不用手动选择；停用后重新插入也保持停用。';
 			freshness.textContent = '每 10 秒刷新 · 最近更新 ' + new Date().toLocaleTimeString();
 			buttons();
 		};
@@ -94,33 +89,18 @@ return view.extend({
 			}).catch(function(e) { ui.addNotification(null, E('p', e.message), 'error'); })
 			.finally(function() { busy = false; buttons(); });
 		};
-		apply.addEventListener('click', function() {
-			var n = Number(metric.value);
-			if (!Number.isInteger(n) || n < 100 || n > 900) {
-				ui.addNotification(null, E('p', '优先级必须是 100–900 的整数。'), 'error'); return;
-			}
-			var selected = select.value;
-			ui.showModal('启用 USB 上网', [
-				E('p', {}, '将 ' + selected + ' 配置为独立 DHCP 出口 usbwan，并加入现有 WAN 防火墙区域。现有 WAN 优先，USB 路由优先级为 ' + n + '。'),
-				E('p', {}, '手机共享网络可能消耗移动流量。开启断网自动切换后，有线上游断网时会自动改用此线路；不提供多线路负载均衡。'),
-				E('div', { 'class': 'right' }, [
-					E('button', { 'class': 'cbi-button cbi-button-neutral', click: ui.hideModal }, '取消'), ' ',
-					E('button', { 'class': 'cbi-button cbi-button-apply', click: function() { ui.hideModal(); invoke(function() { return configure(selected, String(n)); }); } }, '确认启用')
-				])
-			]);
-		});
+		apply.addEventListener('click', function() { invoke(enable); });
 		off.addEventListener('click', function() { invoke(disable); });
 		toggle.addEventListener('click', function() {
 			var wanted = !state.failover.enabled;
 			invoke(function() { return setFailover(wanted); });
 		});
-		retry.addEventListener('click', function() { invoke(reconnect); });
+		retry.addEventListener('click', function() { invoke(enable); });
 		refresh.addEventListener('click', function() {
 			busy = true; buttons();
 			getStatus().then(update).catch(function(e) { ui.addNotification(null, E('p', e.message), 'error'); })
 				.finally(function() { busy = false; buttons(); });
 		});
-		select.addEventListener('change', buttons);
 		update(data);
 		poll.add(function() {
 			if (busy) return Promise.resolve();
@@ -133,12 +113,11 @@ return view.extend({
 				E('p', {}, '插入的硬盘会自动挂载到 /mnt；需要固定位置时在“挂载点”设置。'),
 				E('p', {}, [link('admin/system/mounts', '管理挂载点')])]),
 			E('div', { 'class': 'cbi-section' }, [E('h3', {}, '手机 USB 共享 / USB 网卡上网'), wan, notice,
-				row('USB 网络设备', select), row('路由优先级', metric),
 				E('p', {}, [apply, ' ', off, ' ', retry, ' ', link('admin/network/network', '详细接口设置')]),
 				failover,
 				E('p', {}, toggle),
 				E('p', { 'class': 'cbi-section-description' }, '网线连着但上游断网后，通常 20 秒内改用 USB；有线稳定恢复约半分钟后切回，反复断网时等得更久。切换时已有连接会断开重连。只有网线和 USB 上网卡都接通时才运行检测，U 盘、硬盘、未开启网络共享的手机不会触发；USB 平时几乎不耗流量。'),
-				E('p', { 'class': 'cbi-section-description' }, '使用 DHCP 获取 IPv4 地址与 DNS。默认优先级 200；保持现有 WAN 优先。4G/5G 模块的 QMI、MBIM、串口拨号需另行安装协议支持。')]),
+				E('p', { 'class': 'cbi-section-description' }, '使用 DHCP 获取 IPv4 地址与 DNS。手机共享网络可能消耗移动流量。4G/5G 模块的 QMI、MBIM、串口拨号需另行安装协议支持。')]),
 			E('div', { 'class': 'cbi-section' }, [E('h3', {}, '驱动与兼容性'),
 				E('p', {}, '当前内核：' + data.kernel),
 				support])
