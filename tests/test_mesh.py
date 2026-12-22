@@ -2,6 +2,7 @@
 
 The scan program needs the ucode interpreter; set UCODE to a command if it is not in PATH.
 """
+import atexit
 import hashlib
 import json
 import os
@@ -38,102 +39,141 @@ ROOT = os.environ['MESH_ROOT']
 with open(ROOT + '/calls', 'a') as calls:
     calls.write('\037'.join([os.path.basename(sys.argv[0]), *sys.argv[1:], '\036', '']))
 '''
+# Perl for those that are called for everything: Python takes several times as long to start.
+FAKE_PERL = r'''#!PERL
+use strict;
+my ($root, $text) = $ENV{MESH_ROOT};
+open(my $calls, '>>', "$root/calls") or die;
+print $calls join("\037", $0 =~ s{.*/}{}r, @ARGV, "\036", '');
+close $calls;
+sub load { open(my $input, '<', "$root/$_[0]") or die; local $/; $text = <$input> }
+sub token { $text =~ /\G\s*$_[0]\s*/gc }
+sub string {
+	$text =~ /\G\s*"([^"\\]*(?:\\.[^"\\]*)*)"\s*/gcs or die 'no string in the JSON at ' . pos $text;
+	my ($value, %plain) = ($1, n => "\n", t => "\t", r => "\r", b => "\b", f => "\f");
+	$value =~ s{\\(?:u(....)|(.))}{ my $char = defined $1 ? chr hex $1 : $plain{$2} // $2; utf8::encode($char); $char }ges;
+	return $value;
+}
+'''.replace('PERL', shutil.which('perl') or '/usr/bin/perl')
 # Holds {"config.section": type, "config.section.option": text or list}, once as committed and once with later changes.
-FAKE_UCI = FAKE_PYTHON + r'''
-path, flags, args = ROOT + '/uci.json', set(), sys.argv[1:]
-while args and args[0].startswith('-'):
-    flags.add(args.pop(0))
-store = json.load(open(path))
-data = store['now']
+FAKE_UCI = FAKE_PERL + r'''
+my (%flags, %store);
+$flags{+shift} = 1 while @ARGV and $ARGV[0] =~ /^-/;
 
-def fail(text):
-    if '-q' not in flags:
-        print('uci: ' + text, file=sys.stderr)
-    sys.exit(1)
+# The JSON that Python writes. Each store is a list of the names in their order and a hash of the values.
+sub value {
+	token('\[') or return string();
+	my @items;
+	until (token('\]')) { push @items, string(); token(',') }
+	return \@items;
+}
+sub put { my ($data, $key, $value) = @_; push @{$data->[0]}, $key unless exists $data->[1]{$key}; $data->[1]{$key} = $value }
+sub drop { my ($data, %gone) = ($_[0], map { $_ => 1 } @_[1 .. $#_]); delete @{$data->[1]}{keys %gone}; $data->[0] = [grep { !$gone{$_} } @{$data->[0]}] }
+sub json {
+	my $value = shift;
+	return '[' . join(', ', map { json($_) } @$value) . ']' if ref $value;
+	return '"' . $value =~ s{(["\\\x00-\x1f])}{ sprintf '\u%04x', ord $1 }ger . '"';
+}
+load('uci.json');
+token('\{');
+until (token('\}')) {
+	my $which = string();
+	$store{$which} = [[], {}];
+	token(':'); token('\{');
+	until (token('\}')) { my $key = string(); token(':'); put($store{$which}, $key, value()); token(',') }
+	token(',');
+}
+my $data = $store{now};
+my $values = $data->[1];
 
-def sections(config):
-    return [key for key in data if key.count('.') == 1 and key.startswith(config + '.')]
+sub fail { print STDERR "uci: $_[0]\n" unless $flags{'-q'}; exit 1 }
+sub sections { my $config = shift; return grep { /^\Q$config\E\.[^.]*\z/ } @{$data->[0]} }
+sub below { my ($data, $key) = @_; return grep { $_ eq $key or index($_, "$key.") == 0 } @{$data->[0]} }
+sub quoted { return "'" . $_[0] =~ s/'/'\\''/gr . "'" }
+sub resolve {
+	my ($config, $kind, $place, $rest) = $_[0] =~ /^([^.]*)\.\@(\w[\w-]*)\[(-?\d+)\](.*)\z/s or return $_[0];
+	my @found = grep { $values->{$_} eq $kind } sections($config);
+	fail('Entry not found') if $place >= @found or $place < -@found;
+	return $found[$place] . $rest;
+}
+sub shown {
+	my ($config, $name, @option) = split /\./, $_[0], 3;
+	return $_[0] if $flags{'-X'} or $name !~ /^cfg/;
+	my $kind = $values->{"$config.$name"};
+	my @same = grep { $values->{$_} eq $kind } sections($config);
+	my ($place) = grep { $same[$_] eq "$config.$name" } 0 .. $#same;
+	return join '.', $config, "\@$kind\[$place]", @option;
+}
 
-def resolve(key):
-    config, _, rest = key.partition('.')
-    found = re.fullmatch(r'@(\w[\w-]*)\[(-?\d+)\](.*)', rest)
-    if not found:
-        return key
-    try:
-        return [name for name in sections(config) if data[name] == found[1]][int(found[2])] + found[3]
-    except IndexError:
-        fail('Entry not found')
-
-def shown(key):
-    config, name, *option = key.split('.', 2)
-    if '-X' in flags or not name.startswith('cfg'):
-        return key
-    kind = data[config + '.' + name]
-    place = [other for other in sections(config) if data[other] == kind].index(config + '.' + name)
-    return '.'.join([config, f'@{kind}[{place}]', *option])
-
-quoted = lambda text: "'" + text.replace("'", "'\\''") + "'"
-command = args.pop(0)
-name, equals, value = args[0].partition('=') if args else ('', '', '')
-key = resolve(name)
-if command == 'get':
-    if key not in data:
-        fail('Entry not found')
-    print(' '.join(item if re.fullmatch(r'\S+', item) else quoted(item) for item in data[key]) if isinstance(data[key], list) else data[key])
-elif command == 'show':
-    found = [entry for entry in data if entry == key or entry.startswith(key + '.')]
-    if not found:
-        fail('Entry not found')
-    for entry in found:
-        text = data[entry]
-        print(shown(entry) + '=' + (text if entry.count('.') == 1 else ' '.join(map(quoted, [text] if isinstance(text, str) else text))))
-elif command in ('set', 'add_list'):
-    if not equals or key.count('.') == 2 and key.rpartition('.')[0] not in data:
-        fail('Invalid argument')
-    if command == 'add_list':
-        old = data.get(key, [])
-        data[key] = ([old] if isinstance(old, str) else old) + [value]
-    elif value:
-        data[key] = value
-    else:
-        data.pop(key, None)
-elif command == 'delete':
-    if key not in data:
-        fail('Entry not found')
-    for entry in [entry for entry in data if entry == key or entry.startswith(key + '.')]:
-        del data[entry]
-elif command == 'commit':
-    if os.path.exists(ROOT + '/commit-fails'):
-        fail('I/O error')
-    kept = {entry: old for entry, old in store['saved'].items() if name and not entry.startswith(name + '.')}
-    store['saved'] = {**kept, **{entry: new for entry, new in data.items() if not name or entry.startswith(name + '.')}}
-elif command == 'revert':
-    store['now'] = {entry: old for origin, mine in ((data, False), (store['saved'], True))
-                    for entry, old in origin.items() if entry.startswith(name + '.') == mine}
-else:
-    sys.exit('the fake uci has no ' + command)
-if command not in ('get', 'show'):
-    with open(path + '.new', 'w') as output:
-        json.dump(store, output)
-    os.replace(path + '.new', path)
+my $command = shift @ARGV;
+# A test may want the script to be killed right before one of its changes.
+if (-e "$root/kill-at" and $command !~ /^(?:get|show)$/) {
+	load('kill-at');
+	my $left = $text - 1;
+	open(my $output, '>', "$root/kill-at") or die;
+	print $output $left;
+	close $output;
+	if (!$left) { load('main'); kill 'KILL', $text + 0; exit 1 }
+}
+my ($name, $equals, $value) = ($ARGV[0] // '') =~ /^([^=]*)(=?)(.*)\z/s;
+my $key = resolve($name);
+if ($command eq 'get') {
+	fail('Entry not found') unless exists $values->{$key};
+	my $found = $values->{$key};
+	print ref $found ? join(' ', map { /^\S+\z/ ? $_ : quoted($_) } @$found) : $found, "\n";
+} elsif ($command eq 'show') {
+	my @found = below($data, $key) or fail('Entry not found');
+	for (@found) {
+		my $entry = $values->{$_};
+		print shown($_), '=', (tr/.// == 1 ? $entry : join ' ', map { quoted($_) } ref $entry ? @$entry : $entry), "\n";
+	}
+} elsif ($command eq 'set' or $command eq 'add_list') {
+	fail('Invalid argument') if !$equals or $key =~ /^([^.]*\.[^.]*)\./ and !exists $values->{$1};
+	if ($command eq 'add_list') {
+		my $old = $values->{$key} // [];
+		put($data, $key, [ref $old ? @$old : $old, $value]);
+	} elsif (length $value) {
+		put($data, $key, $value);
+	} else {
+		drop($data, $key);
+	}
+} elsif ($command eq 'delete') {
+	fail('Entry not found') unless exists $values->{$key};
+	drop($data, below($data, $key));
+} elsif ($command eq 'commit' or $command eq 'revert') {
+	fail('I/O error') if $command eq 'commit' and -e "$root/commit-fails";
+	my ($from, $to) = $command eq 'commit' ? ('now', 'saved') : ('saved', 'now');
+	my $mine = sub { $name eq '' or index($_, "$name.") == 0 };
+	drop($store{$to}, grep { $mine->() } @{$store{$to}[0]});
+	put($store{$to}, $_, $store{$from}[1]{$_}) for grep { $mine->() } @{$store{$from}[0]};
+} else {
+	die "the fake uci has no $command\n";
+}
+unless ($command eq 'get' or $command eq 'show') {
+	open(my $output, '>', "$root/uci.json.new") or die;
+	print $output '{', join(', ', map { my $data = $store{$_}; json($_) . ': {' . join(', ', map { json($_) . ': ' . json($data->[1]{$_}) } @{$data->[0]}) . '}' } sort keys %store), '}';
+	close $output;
+	rename "$root/uci.json.new", "$root/uci.json";
+}
 '''
-# Answers are kept by "<object> <method>", or by "list <object>" and the like for other commands.
-FAKE_UBUS = FAKE_PYTHON + r'''
-args = sys.argv[1:]
-while args and args[0].startswith('-'):
-    args = args[2 if args[0] in ('-t', '-s') else 1:]
-if args and args[0] == 'call':
-    args = args[1:3]
-answers = json.load(open(ROOT + '/ubus.json'))
-key = ' '.join(args)
-if key not in answers:
-    print('Command failed: Not found', file=sys.stderr)
-    sys.exit(4)
-answer = answers[key]
-if isinstance(answer, int):
-    sys.exit(answer)
-if answer is not None:
-    print(answer if isinstance(answer, str) else json.dumps(answer))
+# Answers are kept by "<object> <method>", or by "list <object>" and the like for other commands: text, an exit status or null.
+FAKE_UBUS = FAKE_PERL + r'''
+while (@ARGV and $ARGV[0] =~ /^-/) { shift @ARGV if $ARGV[0] =~ /^-[ts]$/; shift @ARGV }
+my $key = join ' ', (@ARGV and $ARGV[0] eq 'call') ? @ARGV[1, 2] : @ARGV;
+load('ubus.json');
+token('\{');
+until (token('\}')) {
+	my $name = string();
+	token(':');
+	my $answer = $text =~ /\G(null|-?\d+)/gc ? $1 : string();
+	token(',');
+	next if $name ne $key;
+	exit $1 if $answer =~ /^(\d+)\z/;
+	print "$answer\n" if $answer ne 'null';
+	exit 0;
+}
+print STDERR "Command failed: Not found\n";
+exit 4;
 '''
 # Only for a host without hexdump. The scripts use one format.
 FAKE_HEXDUMP = FAKE_PYTHON + r'''
@@ -227,6 +267,10 @@ sys.exit(missing)
 '''
 
 
+PROGRAMS = tempfile.TemporaryDirectory()
+atexit.register(PROGRAMS.cleanup)
+
+
 class MeshShell(unittest.TestCase):
     """A router with the package installed. Its settings, answers and commands are up to the test."""
 
@@ -254,8 +298,23 @@ class MeshShell(unittest.TestCase):
         """Put a file on the router."""
         path = self.root / path
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            path.unlink()
+        if mode == 0o755 and str(self.root) not in text:
+            path.unlink(missing_ok=True)
+            path.symlink_to(self.program(text))
+            return
         path.write_text(text, encoding='utf-8')
         path.chmod(mode)
+
+    @staticmethod
+    def program(text):
+        """A file with this program, the same one for all tests: macOS takes long to start one for the first time."""
+        path = Path(PROGRAMS.name) / hashlib.sha256(text.encode()).hexdigest()
+        if not path.exists():
+            path.write_text(text, encoding='utf-8')
+            path.chmod(0o755)
+        return path
 
     def tool(self, name, body=''):
         """Replace a command with these lines of shell; its calls are noted."""
@@ -275,7 +334,9 @@ class MeshShell(unittest.TestCase):
     def answer(self, answers):
         """Add answers of ubus: {'network.wireless status': {...}}. Text is printed as it is, None prints nothing, a number is the exit status."""
         old = json.loads((self.root / 'ubus.json').read_text(encoding='utf-8'))
-        self.write('ubus.json', json.dumps({**old, **answers}))
+        # An exit status stays a number, and what looks like one is no answer of ubus.
+        texts = {key: value if value is None or isinstance(value, (int, str)) else json.dumps(value) for key, value in answers.items()}
+        self.write('ubus.json', json.dumps({**old, **texts}))
 
     def calls(self, *start):
         """The calls so far that begin with these words, as lists."""
@@ -658,17 +719,20 @@ class FreshState(MeshShell):
         self.assertIn('START=99\n', init.read_text())
 
 
-# Time passes only while a script sleeps, ten times as fast. The hook runs with the uptime in $now.
-# While the script waits for its listener to start, really wait for it.
+# Time passes only while a script sleeps, twenty times as fast. The hook runs with the uptime in $now.
+# In a round of WPS it really waits for the listener: first until it runs, later until it has told its event.
 SLEEP = r"""
 run=$MESH_ROOT/var/run/tr3600-mesh
 if [ -e "$run/credentials" ]; then
-	until [ -e "$MESH_ROOT/listening" ]; do /bin/sleep 0.02; done
-else
-	rm -f "$MESH_ROOT/listening"
+	step=listening
+	[ ! -e "$MESH_ROOT/slept" ] || step=told
+	until [ -e "$MESH_ROOT/$step" ]; do /bin/sleep 0.02; done
+	: > "$MESH_ROOT/slept"
+elif [ -e "$MESH_ROOT/listening" ]; then
+	rm -f "$MESH_ROOT/listening" "$MESH_ROOT/slept" "$MESH_ROOT/told"
 fi
 read -r now rest < "$MESH_ROOT/proc/uptime"
-now=$((${now%%.*} + $1 * 10))
+now=$((${now%%.*} + $1 * 20))
 echo "$now.25 9.00" > "$MESH_ROOT/proc/uptime.$$"
 mv "$MESH_ROOT/proc/uptime.$$" "$MESH_ROOT/proc/uptime"
 [ ! -e "$MESH_ROOT/hook" ] || . "$MESH_ROOT/hook"
@@ -680,8 +744,9 @@ printf '%s\037' ubus "$@" "$(printf '\036')" >> "$MESH_ROOT/calls"
 echo $$ >> "$MESH_ROOT/listeners"
 : > "$MESH_ROOT/listening"
 event="$MESH_ROOT/event$(($(wc -l < "$MESH_ROOT/listeners")))"
-until tail -n 1 "$MESH_ROOT/calls" | grep -q wps_start || [ -e "$MESH_ROOT/wps" ]; do /bin/sleep 0.02; done
+until tail -n 1 "$MESH_ROOT/calls" | grep -q wps_start; do /bin/sleep 0.02; done
 [ ! -e "$event" ] || cat "$event"
+: > "$MESH_ROOT/told"
 exec /bin/sleep 50
 """
 
@@ -742,12 +807,19 @@ class Satellite(MeshShell):
             'radio1': {'up': True, 'pending': pending, 'interfaces': [{'section': 'default_radio1', 'ifname': 'phy1-ap0'},
                                                                       *([{'section': 'mesh_bh_sta', 'ifname': sta}] if sta else [])]}}})
 
+    def off(self):
+        """Only the backhaul runs, as while joining."""
+        self.answer({'network.wireless status': {
+            'radio0': {'up': True, 'pending': False, 'interfaces': []},
+            'radio1': {'up': True, 'pending': False, 'interfaces': [{'section': 'mesh_bh_sta', 'ifname': 'phy1-sta0'}]}}})
+
     def replace(self, settings):
         self.write('uci.json', json.dumps({'saved': settings, 'now': settings}))
 
     def joining(self, credentials=False, since='1700000000'):
         """As satellite_convert leaves it, some time ago."""
-        self.configure({'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': since, 'wireless.mesh_bh_sta': 'wifi-iface',
+        self.configure({'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': since, 'tr3600_mesh.node.bssid': self.OWN,
+                        'wireless.default_radio0.disabled': '1', 'wireless.default_radio1.disabled': '1', 'wireless.mesh_bh_sta': 'wifi-iface',
                         'wireless.mesh_bh_sta.device': 'radio1', 'wireless.mesh_bh_sta.mode': 'sta', 'wireless.mesh_bh_sta.encryption': 'wps',
                         'wireless.mesh_bh_sta.multi_ap': '1',
                         **({'wireless.mesh_bh_sta.ssid': 'x', 'wireless.mesh_bh_sta.key': 'y' * 63} if credentials else {})})
@@ -807,7 +879,7 @@ class Satellite(MeshShell):
 
     def loop(self):
         """Run the loop of a fresh router for some rounds; the invitations it accepts."""
-        self.hook('[ $now -lt 1200 ] || echo "root:x:1::::::" > "$MESH_ROOT/etc/shadow"')
+        self.hook('[ $now -lt 1300 ] || echo "root:x:1::::::" > "$MESH_ROOT/etc/shadow"')
         result = self.functions('fresh_loop', replaced='fresh_join() { echo "$1 $2"; uci set tr3600_mesh.node.state=joining; }')
         self.assertEqual((result.returncode, result.stderr), (0, ''))
         return result.stdout.splitlines()
@@ -862,7 +934,7 @@ class Satellite(MeshShell):
             'network.cfg010f15.ports': ['eth1', 'eth0'], 'network.cfg010f15.stp': '1',
             'dhcp.lan.ignore': '1', 'dhcp.lan.dhcpv6': 'disabled', 'dhcp.lan.ra': 'disabled',
             'wireless.radio0.country': 'CN', 'wireless.radio1.country': 'CN', 'wireless.radio0.background_radar': None, 'wireless.radio1.background_radar': '1',
-            'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000'}
+            'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000', 'tr3600_mesh.node.bssid': self.OWN}
         self.assertEqual({key: after.get(key) for key in expected}, expected)
         self.assertEqual({key: value for key, value in after.items() if key.startswith('wireless.mesh_bh_sta')}, {
             'wireless.mesh_bh_sta': 'wifi-iface', 'wireless.mesh_bh_sta.device': 'radio1', 'wireless.mesh_bh_sta.mode': 'sta',
@@ -871,6 +943,26 @@ class Satellite(MeshShell):
         for name in self.SERVICES:
             self.assertEqual(self.calls(name), [] if name == 'zerotier' else [[name, 'disable'], [name, 'stop']])
         self.assertEqual(self.calls('dnsmasq') + self.calls('ustpd'), [])
+
+    def test_no_wifi_of_its_own_while_joining(self):
+        # It has no password yet, and is a part of the LAN of the main router.
+        self.configure({'wireless.guest': 'wifi-iface', 'wireless.guest.device': 'radio0', 'wireless.guest.mode': 'ap',
+                        'wireless.plain': 'wifi-iface', 'wireless.plain.device': 'radio1',
+                        'wireless.off': 'wifi-iface', 'wireless.off.device': 'radio1', 'wireless.off.mode': 'ap', 'wireless.off.disabled': '1'})
+        self.convert()
+        disabled = lambda: {key.split('.')[1] for key, value in self.settings('wireless').items() if key.endswith('.disabled') and value == '1'}
+        self.assertEqual(disabled(), {'default_radio0', 'default_radio1', 'guest', 'plain', 'off'})
+        # netifd does not list them now. Neither a new daemon nor the settings need them.
+        self.off()
+        self.note('deadline', '9999')
+        self.event(1, self.credentials())
+        self.hook('[ -z "$(uci -q get wireless.mesh_bh_sta.ssid)" ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+        result = self.run_mesh('daemon')
+        self.assertEqual((result.returncode, result.stderr, self.resets()), (0, '', []))
+        self.assertEqual(self.apply(self.payload()).returncode, 0)
+        self.assertEqual(disabled(), {'guest', 'plain', 'off'})
+        # Until Wi-Fi is up again, the report still says which router this is.
+        self.assertEqual(self.report()['id'], self.OWN.replace(':', ''))
 
     def test_convert_keeps_the_country_if_the_main_router_has_none(self):
         self.convert('00')
@@ -882,21 +974,11 @@ class Satellite(MeshShell):
         self.replace(self.ROUTER)
         steps = len([call for call in self.calls('uci') if {'set', 'add_list', 'delete', 'commit'} & set(call)])
         # Kill it right before a change, and start again with what was staged and saved.
-        self.write('bin/python/uci', FAKE_UCI, 0o755)
-        self.write('bin/uci', r"""#!/bin/sh
-case "$*" in
-	*set\ *|*add_list\ *|*delete\ *|*commit\ *)
-		n=$(($(cat "$MESH_ROOT/n") - 1))
-		echo $n > "$MESH_ROOT/n"
-		[ $n -ne 0 ] || { kill -9 "$(cat "$MESH_ROOT/main")"; exit 1; } ;;
-esac
-exec "$MESH_ROOT/bin/python/uci" "$@"
-""", 0o755)
         self.assertGreater(steps, 25)
         for last in [2, 3, *range(6, steps + 1, 7)]:
             with self.subTest(last=last):
                 self.replace(self.ROUTER)
-                self.write('n', str(last))
+                self.write('kill-at', str(last))
                 killed = self.functions('echo $$ > "$MESH_ROOT/main"\nsatellite_convert "$1" CN', self.TOKEN)
                 self.assertEqual(killed.returncode, -9)
                 self.convert()
@@ -934,7 +1016,7 @@ exec "$MESH_ROOT/bin/python/uci" "$@"
             key += '12345678'
             with self.subTest(ssid=ssid, key=key):
                 self.stop_listeners()
-                for name in ('listeners', 'listening'):
+                for name in ('listeners', 'listening', 'slept', 'told'):
                     (self.root / name).unlink(missing_ok=True)
                 self.write('calls', '')
                 self.replace(self.ROUTER)
@@ -1001,7 +1083,7 @@ exec "$MESH_ROOT/bin/python/uci" "$@"
                 self.assertIn('resetting', result.stderr)
                 self.assertEqual(self.resets(), [['firstboot', '-y'], ['reboot']])
                 self.assertEqual(self.listeners(), [])
-                self.assertLess(float((self.root / 'proc/uptime').read_text().split()[0]), 1350)
+                self.assertLess(float((self.root / 'proc/uptime').read_text().split()[0]), 1300 + 2 * 20 + 20)
 
     def test_the_time_limit_can_be_set(self):
         for limit, resets in (('', []), ('MESH_JOIN_TIMEOUT=90', [['firstboot', '-y'], ['reboot']])):
@@ -1096,7 +1178,7 @@ exec "$MESH_ROOT/bin/python/uci" "$@"
         expected = {
             'wireless.default_radio0.ssid': 'Home 2', 'wireless.default_radio0.encryption': 'none', 'wireless.default_radio0.key': None, 'wireless.default_radio0.hidden': '1',
             'wireless.default_radio1.ssid': 'Home', 'wireless.default_radio1.encryption': 'sae-mixed', 'wireless.default_radio1.key': 'password', 'wireless.default_radio1.hidden': '0',
-            **{f'wireless.default_radio{n}.{name}': '1' for n in (0, 1) for name in ('ieee80211k', 'bss_transition')},
+            **{f'wireless.default_radio{n}.{name}': value for n in (0, 1) for name, value in (('ieee80211k', '1'), ('bss_transition', '1'), ('disabled', None))},
             'wireless.radio0.country': 'CN', 'wireless.radio1.country': 'CN',
             'wireless.mesh_bh_sta.ssid': 'TR-MESH-0a1b2c', 'wireless.mesh_bh_sta.key': 'b' * 63, 'wireless.mesh_bh_sta.encryption': 'psk2',
             'system.cfg01e48a.hostname': 'cudy-tr3000-000a', 'network.lan.hostname': 'cudy-tr3000-000a', 'usteer.cfg01.network': 'lan',

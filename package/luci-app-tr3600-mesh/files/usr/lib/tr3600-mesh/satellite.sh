@@ -46,11 +46,13 @@ satellite_bridge() {
 # interrupted. The state comes first, so that from then on a time limit applies, and
 # Wi-Fi last, so that mesh_bh_sta stands for the whole.
 satellite_convert() {
-	local radio bridge ports name device option
+	local radio bridge ports name device option bssid
 	radio=$(mesh_radio 5g) && bridge=$(satellite_bridge) || { satellite_fail 'there is no 5 GHz radio or no bridge'; return 1; }
 	if [ "$(mesh_state)" != joining ]; then
+		# Kept, as the interface may get another address next to that of the backhaul.
+		bssid=$(fresh_bssid) || { satellite_fail 'the 5 GHz Wi-Fi is not up'; return 1; }
 		uci -q get tr3600_mesh.node >/dev/null || uci -q set tr3600_mesh.node=node
-		satellite_set tr3600_mesh.node joining_since "$(date +%s)" state joining || { satellite_revert tr3600_mesh; return 1; }
+		satellite_set tr3600_mesh.node bssid "$bssid" joining_since "$(date +%s)" state joining || { satellite_revert tr3600_mesh; return 1; }
 	fi
 	# Always, as uci also shows a state that an interrupted run did not save.
 	uci -q commit tr3600_mesh || { satellite_revert tr3600_mesh; return 1; }
@@ -83,6 +85,13 @@ satellite_convert() {
 	uci -q set wireless.mesh_bh_sta=wifi-iface &&
 		satellite_set wireless.mesh_bh_sta device "$radio" mode sta network lan multi_ap 1 encryption wps &&
 		satellite_set "wireless.$radio" background_radar 1 || return 1
+	# Without a password yet, these would open the LAN of the main router to anybody.
+	for name in $(mesh_sections wifi-iface); do
+		case "$name" in mesh_*) continue ;; esac
+		case "$(uci -q get "wireless.$name.mode")" in
+			''|ap) satellite_set "wireless.$name" disabled 1 || return 1 ;;
+		esac
+	done
 	if [ "$2" != 00 ]; then
 		# The main router may use a channel that is only allowed in its country.
 		for name in 2g 5g; do
@@ -260,8 +269,8 @@ satellite_take() {
 		satellite_set network.lan hostname "$hostname" &&
 		satellite_set "wireless.$radio2" country "$country" &&
 		satellite_set "wireless.$radio5" country "$country" &&
-		satellite_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" ieee80211k 1 bss_transition 1 &&
-		satellite_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" ieee80211k 1 bss_transition 1 &&
+		satellite_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
+		satellite_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
 		satellite_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 &&
 		uci -q set tr3600_mesh.link=link &&
 		satellite_set tr3600_mesh.link main_id "$main_id" main_name "$main_name" main_ip "$ip" applied "$hash" &&
@@ -291,10 +300,9 @@ satellite_number() {
 
 # What the main router shows about this one, as JSON.
 satellite_report() {
-	local section ifname last= id= clients=0 count band backhaul=wired link=
+	local section ifname last= clients=0 count band backhaul=wired link=
 	for band in 2g 5g; do
 		section=$(mesh_fronthaul "$band") && ifname=$(mesh_ifname "$section") || continue
-		[ "$band" = 2g ] || id=$(tr -d ':\n' 2>/dev/null < "/sys/class/net/$ifname/address")
 		[ "$ifname" != "$last" ] || continue
 		last=$ifname
 		count=$(iw dev "$ifname" station dump 2>/dev/null | grep -c '^Station ')
@@ -307,7 +315,7 @@ satellite_report() {
 		[ "$(cat "/sys/class/net/$ifname/brport/state" 2>/dev/null)" != 3 ] || backhaul=wireless
 	fi
 	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s}\n' \
-		"$id" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$(uci -q get tr3600_mesh.link.applied)" "$backhaul" \
+		"$(uci -q get tr3600_mesh.node.bssid | tr -d ':')" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$(uci -q get tr3600_mesh.link.applied)" "$backhaul" \
 		"$(printf '%s\n' "$link" | satellite_number signal)" "$(printf '%s\n' "$link" | satellite_number 'rx bitrate')" \
 		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients"
 }

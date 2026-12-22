@@ -99,14 +99,21 @@ mesh_advertise() {
 	return $failed
 }
 
+# The 5 GHz BSSID, by which the main router finds and names this one. Only a
+# fresh router is sure to have it: later its Wi-Fi is off for a while.
+fresh_bssid() {
+	local section ifname address
+	section=$(mesh_fronthaul 5g) && ifname=$(mesh_ifname "$section") || return 1
+	address=$(cat "/sys/class/net/$ifname/address" 2>/dev/null)
+	[ -n "$address" ] && echo "$address"
+}
+
 # Print "<token> <country>" of an invitation for this router. Anybody can send
 # one, and the kernel also lists those of a while ago.
 fresh_invitation() {
-	local LC_ALL=C section ifname own bssid signal payload token country
-	section=$(mesh_fronthaul 5g) && ifname=$(mesh_ifname "$section") || return 1
-	own=$(cat "/sys/class/net/$ifname/address" 2>/dev/null)
-	[ -n "$own" ] || return 1
-	mesh_scan "$ifname" 2>/dev/null | while IFS='	' read -r bssid signal payload; do
+	local LC_ALL=C own bssid signal payload token country
+	own=$(fresh_bssid) || return 1
+	mesh_scan "$(mesh_ifname "$(mesh_fronthaul 5g)")" 2>/dev/null | while IFS='	' read -r bssid signal payload; do
 		case "$payload" in "1;invite;$own;"*) ;; *) continue ;; esac
 		payload=${payload#"1;invite;$own;"}
 		token=${payload%%;*}

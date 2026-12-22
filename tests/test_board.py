@@ -1,4 +1,5 @@
 """Run the real USB, fan and WED scripts against fake UCI and sysfs."""
+import atexit
 import fcntl
 import json
 import os
@@ -292,6 +293,10 @@ class FanStart(unittest.TestCase):
         self.assertTrue(12 < start < 20)
 
 
+PROGRAMS = tempfile.TemporaryDirectory()
+atexit.register(PROGRAMS.cleanup)
+
+
 class FanCurve(unittest.TestCase):
     """The daemon runs for real; its sleep waits for the test, which plays the fan and the kernel."""
     TRIPS = [125, 120, 117, 115, 85, 40, 65, 72, 80, 88]
@@ -376,6 +381,15 @@ json_get_var() { eval "$1=\$VALUE"; }
         tools = {} if shutil.which('flock') else {'bin/flock': self.FLOCK}
         for name, text in {**tools, 'bin/cp': self.CP, 'bin/mv': self.MV, 'bin/uci': self.UCI, 'bin/logger': '#!/bin/sh\n', 'jshn.sh': self.JSHN, 'init': '#!/bin/sh\n',
                            'bin/sleep': '#!/bin/sh\necho "$1" > "$ROOT/asleep"\nread -r _ < "$ROOT/awake"\n'}.items():
+            if name.startswith('bin/'):
+                # One file for all tests: macOS takes long to start a program for the first time.
+                program = Path(PROGRAMS.name) / name[4:]
+                if not program.exists():
+                    program.write_text(text)
+                    program.chmod(0o755)
+                (self.root / 'bin').mkdir(exist_ok=True)
+                (self.root / name).symlink_to(program)
+                continue
             self.put(name, text)
             (self.root / name).chmod(0o755)
         self.put('uptime', '1000.50 1')
