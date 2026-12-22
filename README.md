@@ -257,5 +257,4 @@ python3 scripts/verify.py                                  # 校验固件并整�
 ## 致谢
 
 - [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) 与 [OpenWrt](https://github.com/openwrt/openwrt)
-- [OpenClash](https://github.com/vernesong/OpenClash)、[mihomo](https://github.com/MetaCubeX/mihomo)、[iStore 与网络向导](https://github.com/linkease)、[Run 安装器](https://github.com/wukongdaily/luci-app-run)
-- fuckme 主题由 [Argon](https://github.com/jerrykuku/luci-theme-argon) 3.2.0 改成（Apache-2.0），外观参照 [MaoFan 主题](https://github.com/huladabang/luci-theme-maofan)
+- [iStore 与网络向导](https://github.com/linkease)、[Run 安装器](https://github.com/wukongdaily/luci-app-run)
