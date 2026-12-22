@@ -172,6 +172,8 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 - **[源码]** netifd 重载时也读取暂存（未 `uci commit`）的设置：`main.uc` 的 `uci_ctx()` 和 `config.c` 的 `config_init_package()` 都用默认的 `/tmp/.uci`。所以 `mesh_pair` 只暂存、不提交，断电即消失；用镜像里的 ucode 以同样的参数读取，确认能看到该段。LuCI 的提交用会话自己的目录（`rpcd uci.c` `rpc_uci_replace_savedir`），不会带上它；命令行的 `uci commit wireless` 会。
 - **[源码]** procd 在实例停止时向整个 cgroup（`/sys/fs/cgroup/services/<服务>/<实例>`）写 `cgroup.kill`（`instance.c` `instance_exit`），`setsid` 躲不开。不同名的服务互不影响，且不需要 init 脚本：`ubus call service set '{"name":…,"instances":{…}}'` 即启动。配对因此是单独的服务 `tr3600-mesh-pair`。
 - **[源码]** 没有名字的 uci 段，其 `cfg…` 名由内容的哈希得出（`list.c` `uci_fixup_section`），改了选项并提交后名字会变，不能长期记住。
+- **[源码]** 重新运行 init 脚本时，命令没变的实例不会重启；用 `procd_set_param file <文件>` 登记文件后，procd 比较其 md5，内容变了就重启（`instance.c` `instance_config_changed`、`instance_file_cmp`）。主路由的 `daemon` 靠它在设置变化后立即同步。
+- **[很可能]** 主路由重启后 `/tmp/dhcp.leases` 是空的，而子路由的网桥没有断开，要到租期过半才续租。主路由因此把子路由最近的地址记在 `/etc/tr3600-mesh/<id>.ip`；主路由换了 LAN 地址时，子路由 5 分钟联系不上就执行 `ifup lan`。
 - BusyBox 的 `timeout` 在命令结束后还留一个监视进程约 1 秒，并继承文件描述符（包括 `flock` 的锁）；在镜像的根文件系统里实测。
 - **[源码]** 本仓库有 `98-tr3600-feeds` 和 `99-tr3600`，后者写入 `system.@imm_init[0].tr3600_doh=1`。`95-tr3600-mesh` 排在它们之前，判断成立。不能用“没有 `imm_init` 节”判断，因为 11、30、90 号脚本可能已经创建它。
 - **补充条件**：从官方 ImmortalWrt 保留配置刷来、又没设密码时，也没有 `tr3600_doh`，会误判为全新。再要求 `system.@imm_init[0].lang` 不存在（它由 `99-default-settings` 写入）。
@@ -197,3 +199,4 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 8. **恢复出厂**：在子路由执行 `firstboot -y; reboot`，确认回到初始化状态。
 9. **替换夹具**：用真实输出替换 `tests/fixtures/mesh/` 的合成文件，MAC 换成占位符，SSID 和会话 ID 换成虚构值。
 10. 用备份 `sysupgrade -r` 还原两台，确认网络恢复。
+11. **设置变化后重新连上**：依次改主路由的国家代码（改成子路由旧国家不允许的信道）、5G 信道和 LAN 地址，确认只有无线回程的子路由约 6 分钟内重新在线并同步。国家代码一项依赖子路由在未设国家时能听到该信道，源码不能证明。

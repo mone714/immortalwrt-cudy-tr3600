@@ -203,14 +203,14 @@ fresh_continue() {
 	while [ "$(mesh_state)" = joining ]; do
 		if fresh_expired && [ "$(mesh_state)" = joining ]; then
 			echo 'tr3600-mesh: no settings from the main router in time, resetting' >&2
-			satellite_leave
+			satellite_leave >/dev/null
 			return 0
 		fi
 		if ! fresh_convert; then
 			:
 		elif ! uci -q get wireless.mesh_bh_sta >/dev/null; then
 			echo 'tr3600-mesh: the router restarted before it was an access point, resetting' >&2
-			satellite_leave
+			satellite_leave >/dev/null
 			return 0
 		elif uci -q get wireless.mesh_bh_sta.ssid >/dev/null; then
 			# An earlier daemon may not have come to one or both of these. They do nothing if it has.

@@ -13,6 +13,8 @@ MAIN_SERVICE=tr3600-mesh-pair
 # When adding failed, but the router is in the list and may have the settings.
 MAIN_KEPT='设置可能没有发送完，子路由已留在列表中，稍后会自动同步；若一直离线，请移除后按它的复位键'
 
+MAIN_BUSY='正在添加或移除另一台路由器，请等它完成'
+
 main_fail() {
 	echo "$1" >&2
 	return 1
@@ -117,11 +119,17 @@ main_lease() {
 }
 
 # The address of a satellite. Its name may be that of an old lease, so the MAC goes first.
+# The leases are gone after a restart of this router, but a satellite may only ask again
+# hours later; until then it is where it was. Its host key tells if that is wrong.
 main_address() {
-	local lease mac
+	local lease mac ip
 	[ "$(mesh_saved "$1")" = satellite ] || return 1
 	mac=$(mesh_saved "$1.mac")
-	lease=$([ -n "$mac" ] && main_lease mac "$mac") || lease=$(main_lease name "$(mesh_saved "$1.name")") || return 1
+	lease=$([ -n "$mac" ] && main_lease mac "$mac") || lease=$(main_lease name "$(mesh_saved "$1.name")") || {
+		ip=$(cat "$MAIN_HOME/$1.ip" 2>/dev/null)
+		case "$ip" in ''|*[!0-9.]*) return 1 ;; esac
+		lease=" $ip"
+	}
 	echo "${lease#* }"
 }
 
@@ -131,8 +139,8 @@ main_connect() {
 	local ip=$1 home status
 	mesh_run_dir && home=$(mktemp -d "$MESH_RUN/ssh.XXXXXX") && mkdir "$home/.ssh" && printf '%s %s\n' "$ip" "$2" > "$home/.ssh/known_hosts" || return 1
 	shift 2
-	# The timeout of BusyBox leaves a process for a moment, which must not keep the lock of a pairing.
-	HOME=$home timeout 30 dbclient -o BatchMode=yes -i "$MAIN_KEY" "root@$ip" "$@" 9>&-
+	# The timeout of BusyBox leaves a process for a moment, which must not keep a lock.
+	HOME=$home timeout "${main_limit:-30}" dbclient -o BatchMode=yes -i "$MAIN_KEY" "root@$ip" "$@" 8>&- 9>&-
 	status=$?
 	rm -rf "$home"
 	return $status
@@ -298,6 +306,9 @@ main_tidy() {
 	return $status
 }
 
+# Let the init script start or stop the daemon.
+main_announce() { ubus call service event '{"type":"config.change","data":{"package":"tr3600_mesh"}}'; }
+
 # For the init script: tidy up, unless a router is being added now.
 main_recover() {
 	uci -q get wireless.mesh_pair >/dev/null || [ -e "$MESH_RUN/forming" ] ||
@@ -330,6 +341,7 @@ main_progress() {
 		# While main_add has the lock, procd may not know of the pairing yet.
 		flock -n 9 && ! main_pairing && main_unfinished || exit 0
 		main_tidy
+		! mesh_has_satellites || main_announce
 		if main_listed; then main_note failed "$MAIN_KEPT"; else main_note failed '添加过程意外中断，请重试'; fi
 	) 9> "$MESH_RUN/pair.lock"
 	cat "$MESH_RUN/pair.json"
@@ -345,10 +357,10 @@ main_listed() {
 # Does the page still wait for the end of a pairing?
 main_unfinished() { case "$(jsonfilter -q -i "$MESH_RUN/pair.json" -e '@.stage')" in pairing|provisioning) ;; *) return 1 ;; esac; }
 
-# Wait a little for the lock: all but a pairing only have it for a moment.
+# main_lock [descriptor]: wait a little for a lock. Most only have one for a moment.
 main_lock() {
 	local tries=5
-	until flock -n 9; do
+	until flock -n "${1:-9}"; do
 		tries=$((tries - 1))
 		[ "$tries" -gt 0 ] || return 1
 		sleep 1
@@ -373,14 +385,19 @@ main_start() {
 	ubus call service set "$(json_dump)" >/dev/null
 }
 
+# Can satellites be added now? Says why not.
+main_ready() {
+	[ "$(mesh_state)" = standalone ] || { main_fail '本机不是主路由或尚未就绪，不能添加子路由'; return 1; }
+	main_eligible && main_check
+}
+
 # main_add <bssid>: check whether that router can be added, and start with it in the background.
 main_add() {
 	local LC_ALL=C hex='[0-9a-f][0-9a-f]'
 	case "$1" in $hex:$hex:$hex:$hex:$hex:$hex) ;; *) main_fail '路由器地址无效，请重新搜索'; return 1 ;; esac
-	[ "$(mesh_state)" = standalone ] || { main_fail '本机不是主路由或尚未就绪，不能添加子路由'; return 1; }
-	main_eligible && main_check && mesh_run_dir || return 1
+	main_ready && mesh_run_dir || return 1
 	(
-		! main_pairing && main_lock && ! main_pairing || { main_fail '正在添加另一台路由器，请等它完成'; exit 1; }
+		! main_pairing && main_lock && ! main_pairing || { main_fail "$MAIN_BUSY"; exit 1; }
 		main_tidy && main_unstaged || exit 1
 		rm -f "$MESH_RUN/adding"
 		main_note pairing '正在准备回程 Wi-Fi，5G 设备会短暂断开'
@@ -458,7 +475,7 @@ main_provision() {
 	while :; do
 		if ip=$(main_address "$1"); then
 			main_sent=1
-			[ "$(printf '%s\n' "$payload" | main_connect "$ip" "$hostkey" '/usr/libexec/tr3600-mesh apply')" != "$wanted" ] || return 0
+			[ "$(printf '%s\n' "$payload" | main_connect "$ip" "$hostkey" '/usr/libexec/tr3600-mesh apply')" != "$wanted" ] || { main_note_sent "$1" "${wanted#ok }"; return 0; }
 		fi
 		tries=$((tries - 1))
 		[ "$tries" -gt 0 ] || return 1
@@ -470,8 +487,9 @@ main_provision() {
 # answer was lost: then it has no time limit any more and must be told to leave. Fails if
 # that is not certain; the router stays in the list, where it can be sent the settings later.
 main_drop() {
-	[ -z "$main_sent" ] || main_ssh "$1" '/usr/libexec/tr3600-mesh leave' </dev/null >/dev/null 2>&1 || return 1
+	[ -z "$main_sent" ] || main_reset "$1" || return 1
 	uci -q delete "tr3600_mesh.$1" && uci -q commit tr3600_mesh || { uci -q revert tr3600_mesh; return 1; }
+	main_forget_notes "$1"
 }
 
 # The steps of adding a router. Sets main_reason if one of them fails.
@@ -492,6 +510,7 @@ main_pair_steps() {
 	# without this nothing would know of it after a power cut.
 	main_reason='无法保存子路由，它将自动恢复，请几分钟后重试'
 	added=$(date +%s)
+	main_forget_notes "$id"
 	# For main_listed, in case this is killed.
 	fresh_note adding "$id $added" && uci -q set "tr3600_mesh.$id=satellite" &&
 		mesh_set "tr3600_mesh.$id" bssid "$1" model "$model" name "$name" mac "${lease% *}" hostkey "$hostkey" added "$added" &&
@@ -513,8 +532,7 @@ main_pair_end() {
 	trap - EXIT
 	uci -q revert tr3600_mesh
 	main_tidy
-	# The init script starts the daemon for the first satellite.
-	! mesh_has_satellites || ubus call service event '{"type":"config.change","data":{"package":"tr3600_mesh"}}'
+	! mesh_has_satellites || main_announce
 	if [ -n "$main_added" ]; then
 		main_note 'done' "已添加 $main_added"
 	else
@@ -536,9 +554,231 @@ main_pair() {
 	main_pair_steps "$1"
 }
 
-# The daemon of a main router has nothing to do without satellites.
-main_loop() {
-	while mesh_has_satellites; do
-		sleep 60
+# Keeping satellites in step
+
+# The satellite with this id, or a message.
+main_known() {
+	local LC_ALL=C
+	case "$1" in *[!0-9a-f]*) ;; ????????????) [ "$(mesh_saved "$1")" != satellite ] || return 0 ;; esac
+	main_fail '没有这台子路由'
+}
+
+# Has somebody else staged changes in these configs? A pairing always has some.
+main_staged() {
+	local config
+	for config in "$@"; do uci -q changes "$config"; done | grep -qv '^-\{0,1\}wireless\.mesh_pair'
+}
+
+# Forget what is noted about a satellite that is new or gone.
+main_forget_notes() { rm -f "$MESH_RUN/$1.json" "$MESH_RUN/$1.sent" "$MAIN_HOME/$1.ip"; }
+
+# main_note_sent <id> <hash>: the satellite has saved these settings, but still has to put them into effect.
+main_note_sent() { fresh_note "$1.sent" "$2 $(fresh_uptime)"; }
+
+# main_waiting <id> <hash>: has it got them so recently that it may still be at that?
+main_waiting() {
+	local hash since
+	read -r hash since 2>/dev/null < "$MESH_RUN/$1.sent" && [ "$hash" = "$2" ] && [ $(($(fresh_uptime) - since)) -lt 120 ]
+}
+
+# A report on stdin as the inside of a JSON object. It is from another router, so nothing
+# is passed on that is not of the expected form. Fails if it is no report.
+main_report() {
+	local LC_ALL=C report name
+	report=$(head -c 2049)
+	[ "${#report}" -le 2048 ] || return 1
+	for name in model hostname applied backhaul signal rx_rate tx_rate clients; do
+		printf '%s=%s\n' "$name" "$(printf '%s\n' "$report" | jsonfilter -q -l 1 -e "@.$name" 2>/dev/null | head -n 1)"
+	done | awk '
+		function text(name, good) { return "\"" name "\":\"" (good ? got[name] : "") "\"," }
+		function number(name) { return "\"" name "\":" (length(got[name]) <= 12 && got[name] ~ /^-?(0|[1-9][0-9]*)([.][0-9]+)?$/ ? got[name] : "null") }
+		{ at = index($0, "="); got[substr($0, 1, at - 1)] = substr($0, at + 1) }
+		END {
+			if (got["backhaul"] !~ /^(wired|wireless)$/ || got["applied"] != "" && (length(got["applied"]) != 32 || got["applied"] ~ /[^0-9a-f]/)) exit 1
+			print text("model", got["model"] ~ /^tr3[06]00$/) text("hostname", length(got["hostname"]) <= 63 && got["hostname"] !~ /[^A-Za-z0-9-]/) \
+				text("applied", 1) text("backhaul", 1) number("signal") "," number("rx_rate") "," number("tx_rate") "," number("clients")
+		}'
+}
+
+# main_silent <id>: keep the last report, but it is not there now.
+main_silent() {
+	local line
+	line=$(cat "$MESH_RUN/$1.json" 2>/dev/null) && [ -n "$line" ] || return 0
+	fresh_note "$1.json" "${line%%,*},\"online\":false,${line#*,*,}"
+}
+
+# main_visit <id>: get the report of a satellite, and send it the settings if it has others.
+main_visit() {
+	main_known "$1" && mesh_run_dir || return 1
+	( main_lock 8 || { main_fail "$1: 正在与这台子路由通信，请稍后再试"; exit 1; }
+		main_visit_steps "$1" ) 8> "$MESH_RUN/$1.lock"
+}
+
+main_visit_steps() {
+	local ip report applied payload wanted answer main_limit=15
+	if ! ip=$(main_address "$1") || ! report=$(main_ssh "$1" '/usr/libexec/tr3600-mesh report' </dev/null 2>/dev/null | main_report); then
+		main_silent "$1"
+		main_fail "$1: 子路由没有响应"
+		return 1
+	fi
+	# It may have been removed meanwhile.
+	main_known "$1" || return 1
+	fresh_note "$1.json" "{\"seen\":$(fresh_uptime),\"online\":true,$report}"
+	# On the flash, so only if it is new.
+	[ "$(cat "$MAIN_HOME/$1.ip" 2>/dev/null)" = "$ip" ] || { echo "$ip" > "$MAIN_HOME/$1.ip.new" && mv "$MAIN_HOME/$1.ip.new" "$MAIN_HOME/$1.ip"; }
+
+	! main_staged wireless || { main_fail "$1: 无线设置里有命令行留下的未保存更改，暂不同步"; return 1; }
+	payload=$(main_payload "$1") && wanted=$(printf '%s\n' "$payload" | md5sum) && wanted=${wanted%% *} || return 1
+	applied=${report#*\"applied\":\"}
+	applied=${applied%%\"*}
+	[ "$applied" != "$wanted" ] || return 0
+	# Without a hash, either it is about to use what it has got, or it never got anything.
+	[ -n "$applied" ] || ! main_waiting "$1" "$wanted" || return 0
+	main_limit=30
+	answer=$(printf '%s\n' "$payload" | main_ssh "$1" '/usr/libexec/tr3600-mesh apply' 2>&1 | head -c 200 | LC_ALL=C tr -cd ' -~')
+	case "$answer" in
+		*"ok $wanted"*) main_note_sent "$1" "$wanted" ;;
+		*) main_fail "$1: 设置没有发送成功，稍后会自动重试：$answer" ;;
+	esac
+}
+
+# main_sync [id]: visit one satellite, or all at once, so that none has to wait for another.
+main_sync() {
+	local id pid pids= status=0
+	[ -z "$1" ] || { main_visit "$1"; return; }
+	for id in $(mesh_satellites); do
+		main_visit "$id" &
+		pids="$pids $!"
 	done
+	for pid in $pids; do wait "$pid" || status=1; done
+	return $status
+}
+
+# What satellites need, and a restored backup or a change by hand may have taken away.
+main_upkeep() {
+	if [ -x /etc/init.d/usteer ]; then
+		/etc/init.d/usteer enabled || /etc/init.d/usteer enable
+		/etc/init.d/usteer running || /etc/init.d/usteer start
+	fi >/dev/null 2>&1
+	uci -q get wireless.mesh_bh >/dev/null || ! mesh_saved main.backhaul_ssid >/dev/null || (
+		flock -n 9 && ! main_pairing && main_unstaged && main_form && wifi reload
+	) 9> "$MESH_RUN/pair.lock"
+}
+
+# Put what went wrong in a round into the log, unless it was the same the last time.
+main_complain() {
+	sort "$MESH_RUN/problems.new" > "$MESH_RUN/problems.now"
+	cmp -s "$MESH_RUN/problems.now" "$MESH_RUN/problems" || cat "$MESH_RUN/problems.now" >&2
+	mv "$MESH_RUN/problems.now" "$MESH_RUN/problems"
+	rm -f "$MESH_RUN/problems.new"
+}
+
+# The daemon of a main router. It has nothing to do without satellites. The init script
+# starts it again after a change of the settings, so the first round is at once.
+main_loop() {
+	local round=0 failed
+	mesh_run_dir || return 1
+	while mesh_has_satellites; do
+		failed=
+		{ main_upkeep; main_sync || failed=1; } 2> "$MESH_RUN/problems.new"
+		main_complain
+		! type dfs_check >/dev/null 2>&1 || dfs_check
+		[ -z "$MESH_LOOP_ONCE" ] || return 0
+		round=$((round + 1))
+		# After a change Wi-Fi starts again, here or there, and nobody answers for a moment.
+		if [ -n "$failed" ] && [ "$round" -lt 5 ]; then sleep 15; else sleep 60; fi
+	done
+}
+
+# Showing and managing them
+
+# A string as JSON.
+main_quote() { printf '"%s"' "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037' | LC_ALL=C sed 's/[\\"]/\\&/g')"; }
+
+# main_show <id>: a satellite as JSON, from its last report. Asking it would take too long.
+main_show() {
+	local LC_ALL=C name ip model line seen online=false age=null rest
+	name=$(mesh_saved "$1.name")
+	model=$(mesh_saved "$1.model")
+	case "$model" in tr3600|tr3000) ;; *) model= ;; esac
+	ip=$(main_address "$1")
+	rest="\"model\":\"$model\",\"hostname\":\"\",\"applied\":\"\",\"backhaul\":null,\"signal\":null,\"rx_rate\":null,\"tx_rate\":null,\"clients\":null}"
+	line=$(cat "$MESH_RUN/$1.json" 2>/dev/null)
+	if [ -n "$line" ]; then
+		seen=${line%%,*}
+		age=$(($(fresh_uptime) - ${seen#*:}))
+		rest=${line#*,*,}
+		# If the daemon does not run, nobody knows.
+		case "$line" in *,\"online\":true,*) [ "$age" -gt 180 ] || online=true ;; esac
+	fi
+	printf '{"id":"%s","name":%s,"ip":"%s","online":%s,"age":%s,%s' "$1" "$(main_quote "${name:-$1}")" "$ip" "$online" "$age" "$rest"
+}
+
+# For the page, which asks all the time. A satellite tells who its main router is and
+# how it is connected. "age" is the number of seconds since a satellite answered.
+main_status() {
+	local role message= eligible=false dfs='{"downgraded":false,"home":"","auto":false}' id comma= own=
+	role=$(mesh_state)
+	if [ "$role" = standalone ]; then
+		! mesh_has_satellites || role=main
+		if ! message=$(main_ready 2>&1); then
+			:
+		elif main_staged wireless network; then
+			message=$(main_unstaged 2>&1)
+		else
+			eligible=true
+		fi
+		! type dfs_status >/dev/null 2>&1 || dfs=$(dfs_status)
+	elif [ "$role" = satellite ]; then
+		own=$(satellite_report | main_report) && own=",$own"
+		own=",\"main_name\":$(main_quote "$(mesh_saved link.main_name)"),\"main_ip\":$(main_quote "$(mesh_saved link.main_ip)")$own"
+	fi
+	printf '{"role":%s,"eligible":%s,"message":%s,"dfs":%s%s,"satellites":[' "$(main_quote "$role")" "$eligible" "$(main_quote "$message")" "$dfs" "$own"
+	[ "$role" != main ] || for id in $(mesh_satellites); do
+		printf '%s' "$comma"
+		main_show "$id"
+		comma=,
+	done
+	echo ']}'
+}
+
+# main_reset <id>: back to a fresh router. Fails unless it says that it is done.
+main_reset() { [ "$(main_ssh "$1" '/usr/libexec/tr3600-mesh leave' </dev/null 2>/dev/null)" = ok ]; }
+
+main_reboot() {
+	main_known "$1" || return 1
+	# Later, as the answer has to get out first.
+	main_ssh "$1" '( sleep 1; reboot ) </dev/null >/dev/null 2>&1 &' </dev/null 2>/dev/null || main_fail '子路由没有响应，无法重启'
+}
+
+# main_remove <id>: reset a satellite and take it off the list.
+main_remove() { main_dismiss "$1" reset; }
+
+# main_forget <id>: only take it off the list.
+main_forget() { main_dismiss "$1"; }
+
+# main_dismiss <id> [reset]: the last one takes the mesh with it.
+main_dismiss() {
+	main_known "$1" && mesh_run_dir || return 1
+	(
+		! main_pairing && main_lock && ! main_pairing || { main_fail "$MAIN_BUSY"; exit 1; }
+		main_known "$1" || exit 1
+		# The end of the mesh has to wait for changes of somebody else, and then so does all of this.
+		[ "$(mesh_satellites)" != "$1" ] || { main_tidy && main_unstaged; } || exit 1
+		if [ "$2" = reset ]; then
+			# No settings may arrive in the middle of a reset.
+			main_lock 8 || { main_fail '这台子路由正忙或没有响应，请稍后再试；若它一直离线，请改用“忘记”'; exit 1; }
+			main_reset "$1" ||
+				{ main_fail '子路由没有确认恢复出厂，因此没有移除。若它已离线，请改用“忘记”，之后按它的复位键恢复出厂'; exit 1; }
+		fi
+		uci -q revert tr3600_mesh
+		uci -q delete "tr3600_mesh.$1" && uci -q commit tr3600_mesh ||
+			{ uci -q revert tr3600_mesh; main_fail '无法保存设置，子路由仍在列表中，请稍后用“忘记”移除它'; exit 1; }
+		sync
+		main_forget_notes "$1"
+		status=0
+		main_tidy || status=1
+		main_announce
+		[ "$status" = 0 ] || main_fail '子路由已移除，但回程 Wi-Fi 还没有撤掉。处理上面的问题后，重启路由器即可自动完成'
+	) 8> "$MESH_RUN/$1.lock" 9> "$MESH_RUN/pair.lock"
 }

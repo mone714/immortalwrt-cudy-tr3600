@@ -152,6 +152,8 @@ satellite_reload() {
 	# The answer to the main router has to get out first: its connection goes away now.
 	sleep 2
 	reload_config
+	# reload_config compares files, and what satellite_search has staged is in none.
+	wifi reload
 	# It may take a while to start, so not before the rest.
 	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer start
 	rm -f "$MESH_RUN/reloading"
@@ -161,10 +163,53 @@ satellite_reload() {
 # whatever happens, while everything that began in an SSH session, setsid or not, is
 # killed with the cgroup of dropbear when that stops, as it does when the LAN goes down.
 satellite_loop() {
+	local round=0 lost=0
 	while [ "$(mesh_state)" = satellite ]; do
 		satellite_reload
+		round=$((round + 1))
+		[ $((round % 12)) -ne 0 ] || satellite_search
 		sleep 5
 	done
+}
+
+# Once a minute: is the main router there? If not for five minutes, do what helps if
+# its settings changed while this one could not get them, and again every five minutes.
+# Uses the variable lost of satellite_loop.
+satellite_search() {
+	local server ifname
+	server=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@.data.dhcpserver')
+	if [ -n "$server" ] && ping -c 1 -W 2 "$server" >/dev/null 2>&1; then
+		lost=0
+		return 0
+	fi
+	lost=$((lost + 1))
+	[ $((lost % 5)) -eq 0 ] || return 0
+	if ! ifname=$(mesh_ifname mesh_bh_sta) || ! iw dev "$ifname" link 2>/dev/null | grep -q '^Connected'; then
+		( flock -n 9 && satellite_other_country ) 9> "$MESH_RUN/lock" && wifi reload
+	fi
+	# The main router may have another address now. The bridge stays up when the backhaul
+	# comes back, so the old lease would be kept for hours.
+	[ -z "$server" ] || ifup lan
+}
+
+# The main router may use a channel now that the country here does not allow. Without a
+# country all channels can at least be listened to. Only staged, and in turns with the
+# saved country, as the main router may just have been off.
+satellite_other_country() {
+	local band radio
+	[ -z "$(uci -q changes wireless)" ] || { uci -q revert wireless; return 0; }
+	[ -n "$(uci -q get "wireless.$(mesh_radio 5g).country")" ] || return 1
+	# So the main router sends the country again, whether it is another one or not.
+	satellite_unapplied || return 1
+	for band in 2g 5g; do
+		radio=$(mesh_radio "$band") && mesh_set "wireless.$radio" country '' || { satellite_revert wireless; return 1; }
+	done
+}
+
+# Do not claim to have the settings of the last time any more.
+satellite_unapplied() {
+	[ -n "$(mesh_saved link.applied)" ] || return 0
+	uci -q delete tr3600_mesh.link.applied && uci -q commit tr3600_mesh || satellite_revert tr3600_mesh
 }
 
 # satellite_proof <nonce>: show the main router that this is the router that did WPS
@@ -281,6 +326,8 @@ satellite_take() {
 		mesh_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" disabled '' ieee80211k 1 bss_transition 1 &&
 		mesh_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 ||
 		{ satellite_revert $changed; return 1; }
+	# If this is interrupted, neither the old settings nor the new ones are complete.
+	satellite_unapplied || { satellite_revert $changed; return 1; }
 	# The key before the password, as without either the main router could not come back.
 	mv "$keys" /etc/dropbear/authorized_keys && mv "$shadow" /etc/shadow || { satellite_revert $changed; return 1; }
 	# uci writes its files through to the flash. These must not be older than those.
@@ -339,5 +386,7 @@ satellite_leave() {
 	case "$(mesh_state)" in joining|satellite) ;; *) satellite_fail 'this router is not in a mesh'; return 1 ;; esac
 	# The main router forgets this one if this succeeds.
 	firstboot -y || { satellite_fail 'the factory reset failed'; return 1; }
+	# Before the restart, which may cut the connection before the exit status is sent.
+	echo ok
 	reboot
 }
