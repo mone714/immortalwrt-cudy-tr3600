@@ -27,7 +27,7 @@ index 0000000..4d0f913
 +needed() {
 +	# Behind another router, its DHCP helper (dhns) looks after the LAN address.
 +	uci -q get network.planb >/dev/null && return 0
-+	[ "$(uci -q get quickstart.main.disableDHNS)" = 1 ] || case "$(uci -q get network.lan.proto)" in
++	[ "$(uci -q get quickstart.main.disable_dhns)" = 1 ] || case "$(uci -q get network.lan.proto)" in
 +		dhcp) return 0 ;;
 +		static) [ -z "$(uci -q get network.lan.gateway)" ] || return 0 ;;
 +	esac
@@ -42,7 +42,7 @@ index 0000000..4d0f913
 +# LAN, unless that is off. The LAN need not be up, so ask its configuration.
 +conflict() {
 +	local lan
-+	[ "$(uci -q get quickstart.main.disableDHNS)" != 1 ] || return 1
++	[ "$(uci -q get quickstart.main.disable_dhns)" != 1 ] || return 1
 +	set -- $(ubus -S call network.interface.wan status 2>/dev/null |
 +		jsonfilter -q -e '@["ipv4-address"][0].address' -e '@["ipv4-address"][0].mask')
 +	[ -n "$2" ] || return 1

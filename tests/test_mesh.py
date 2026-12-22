@@ -1046,7 +1046,7 @@ class Satellite(MeshShell):
             'network.cfg010f15.ports': ['eth1', 'eth0'], 'network.cfg010f15.stp': '1',
             'dhcp.lan.ignore': '1', 'dhcp.lan.dhcpv6': 'disabled', 'dhcp.lan.ra': 'disabled',
             'wireless.radio0.country': 'CN', 'wireless.radio1.country': 'CN', 'wireless.radio0.background_radar': None, 'wireless.radio1.background_radar': None,
-            'quickstart.main.disableDHNS': '1', 'quickstart.main.disable_dhns': '1',
+            'quickstart.main.disable_dhns': '1',
             'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000', 'tr3600_mesh.node.bssid': self.OWN}
         self.assertEqual({key: after.get(key) for key in expected}, expected)
         self.assertEqual({key: value for key, value in after.items() if key.startswith('wireless.mesh_bh_sta')}, {
@@ -1080,7 +1080,7 @@ class Satellite(MeshShell):
                 self.assertEqual((result.returncode, result.stderr), (0, ''))
                 # They do not run yet, so there is nothing to stop.
                 self.assertEqual([call for call in self.calls() if call[0] in self.SERVICES], [[name, 'disable'] for name in self.SERVICES] if off else [])
-                self.assertEqual(self.settings('quickstart'), {'quickstart.main': 'quickstart', **({'quickstart.main.disableDHNS': '1', 'quickstart.main.disable_dhns': '1'} if off else {})})
+                self.assertEqual(self.settings('quickstart'), {'quickstart.main': 'quickstart', **({'quickstart.main.disable_dhns': '1'} if off else {})})
 
     def test_no_wifi_of_its_own_while_joining(self):
         # It has no password yet, and is a part of the LAN of the main router.

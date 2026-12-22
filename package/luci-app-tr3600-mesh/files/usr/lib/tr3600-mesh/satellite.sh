@@ -22,7 +22,7 @@ satellite_revert() {
 # Keep the services above off, now ("stop") or from the first start of a new image on.
 # The network wizard needs more, as its pages in LuCI start it again: its DHCP helper is
 # for a router that gets the address of its LAN from another one, as this one does, and
-# keeps it running. The program knows the option by one name, its idle-exit.sh by the other.
+# keeps it running.
 satellite_services_off() {
 	local name
 	for name in $SATELLITE_OFF; do
@@ -32,7 +32,7 @@ satellite_services_off() {
 		[ "$1" != stop ] || timeout 20 "/etc/init.d/$name" stop
 	done >/dev/null 2>&1
 	uci -q get quickstart.main >/dev/null || return 0
-	mesh_set quickstart.main disable_dhns 1 disableDHNS 1 && uci -q commit quickstart || satellite_revert quickstart
+	mesh_set quickstart.main disable_dhns 1 && uci -q commit quickstart || satellite_revert quickstart
 }
 
 # satellite_convert <token> <country>: turn a fresh router into an access point

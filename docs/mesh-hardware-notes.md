@@ -216,7 +216,7 @@ HT、VHT、HE 沿用当前配置，EHT 跟随 HE，不必传。CAC 期间内核�
 - BusyBox 的 `timeout` 在命令结束后还留一个监视进程约 1 秒，并继承文件描述符（包括 `flock` 的锁）；在镜像的根文件系统里实测。
 - **[源码]** 本仓库有 `98-tr3600-feeds` 和 `99-tr3600`，后者写入 `system.@imm_init[0].tr3600_doh=1`。`95-tr3600-mesh` 排在它们之前，判断成立。不能用“没有 `imm_init` 节”判断，因为 11、30、90 号脚本可能已经创建它。
 - **补充条件**：从官方 ImmortalWrt 保留配置刷来、又没设密码时，也没有 `tr3600_doh`，会误判为全新。再要求 `system.@imm_init[0].lang` 不存在（它由 `99-default-settings` 写入）。
-- **[源码]** 子路由应停用（存在才处理）：`openclash`、`tr3600-failover`、`quickstart`、`startdhns`、`ddns`、`adguardhome`、`https-dns-proxy`、`tailscale`、`tailscale-settings`、`zerotier`、`odhcpd`。`startdhns` 会随网络变化再次启动 `quickstart`，必须一起停；接口 hotplug `21-startdhns` 只对 `wan` 和 `planb` 动作。只停用还不够：打开网络向导等页面会启动 `quickstart`，而 `network.lan.proto=dhcp` 时 `idle-exit.sh` 认为它一直有事可做，不再退出。`idle-exit.sh` 看的是 `quickstart.main.disableDHNS`，程序本身不认这个名字，只认 `disable_dhns`（在镜像的根文件系统里实测：`quickstart uciChange` 只在后者为 1 时返回 501），所以两个都设为 1。新镜像可能带来旧镜像没有的服务，因此 `95-tr3600-mesh` 在子路由上再停用一遍。
+- **[源码]** 子路由应停用（存在才处理）：`openclash`、`tr3600-failover`、`quickstart`、`startdhns`、`ddns`、`adguardhome`、`https-dns-proxy`、`tailscale`、`tailscale-settings`、`zerotier`、`odhcpd`。`startdhns` 会随网络变化再次启动 `quickstart`，必须一起停；接口 hotplug `21-startdhns` 只对 `wan` 和 `planb` 动作。只停用还不够：打开网络向导等页面会启动 `quickstart`，而 `network.lan.proto=dhcp` 时 `idle-exit.sh` 认为它一直有事可做，不再退出。所以把 `quickstart.main.disable_dhns` 设为 1（在镜像的根文件系统里实测：此时 `quickstart uciChange` 返回 501，`idle-exit.sh` 也读这个名字）。新镜像可能带来旧镜像没有的服务，因此 `95-tr3600-mesh` 在子路由上再停用一遍。
 
 ## 8. 升级与恢复出厂
 

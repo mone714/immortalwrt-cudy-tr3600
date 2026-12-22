@@ -81,7 +81,7 @@ class QuickstartIdle(unittest.TestCase):
                       ['network.lan.proto=static', 'network.planb=interface']):
             self.config(*lines)
             self.assertTrue(self.needed(), lines)
-        self.config('network.lan.proto=dhcp', 'quickstart.main.disableDHNS=1')
+        self.config('network.lan.proto=dhcp', 'quickstart.main.disable_dhns=1')
         self.assertFalse(self.needed())
 
     def test_device_rules_need_it(self):
@@ -107,7 +107,7 @@ class QuickstartIdle(unittest.TestCase):
 
     def test_conflict_is_ignored_when_the_helper_is_off(self):
         self.assertTrue(self.conflict('192.168.10.1/24', '192.168.10.118/24'))
-        self.config('network.lan.proto=static', 'network.lan.ipaddr=192.168.10.1/24', 'quickstart.main.disableDHNS=1')
+        self.config('network.lan.proto=static', 'network.lan.ipaddr=192.168.10.1/24', 'quickstart.main.disable_dhns=1')
         self.assertFalse(self.needed())
 
     def test_conflict_that_stays_does_not_keep_it_running(self):
