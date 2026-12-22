@@ -1,0 +1,19 @@
+Subject: dropbear: follow a bridge that is recreated
+
+A change of its settings makes netifd delete br-lan and create it again. The two
+events come within a second, so procd reloads the service once, finds the same
+command and leaves it bound to the device that is gone: nobody can log in by SSH.
+
+diff --git a/package/network/services/dropbear/files/dropbear.init b/package/network/services/dropbear/files/dropbear.init
+index 49035ad..4e13510 100755
+--- a/package/network/services/dropbear/files/dropbear.init
++++ b/package/network/services/dropbear/files/dropbear.init
+@@ -319,6 +319,8 @@ dropbear_instance()
+ 	if [ -n "${iface}" ] ; then
+ 		# if ${iface} is non-empty then ${ndev} is non-empty too
+ 		procd_append_param command -l "${ndev}" -p "${Port}"
++		# the socket stays bound to the old device if a bridge is recreated
++		procd_set_param netdev "${ndev}"
+ 	else
+ 		if [ -z "${ipaddrs}" ] ; then
+ 			procd_append_param command -p "${Port}"

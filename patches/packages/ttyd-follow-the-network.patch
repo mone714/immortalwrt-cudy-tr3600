@@ -1,0 +1,23 @@
+Subject: ttyd: follow a bridge that is recreated
+
+As for dropbear, see patches/0007. It had no trigger for the network either.
+
+diff --git a/utils/ttyd/files/ttyd.init b/utils/ttyd/files/ttyd.init
+index 7e24aea..5cdb6d5 100644
+--- a/utils/ttyd/files/ttyd.init
++++ b/utils/ttyd/files/ttyd.init
+@@ -82,6 +82,8 @@ ttyd_instance()
+ 		${debug:+-d $debug}
+ 	config_list_foreach "$1" client_option "procd_append_param command -t"
+ 	procd_append_param command $command
++	# it stops listening for good when the device is recreated
++	[ -z "$interface" ] || procd_set_param netdev "$interface"
+ 	procd_set_param stdout 1
+ 	procd_set_param stderr 1
+ 	procd_close_instance
+@@ -99,4 +101,5 @@ shutdown() {
+ 
+ service_triggers() {
+ 	procd_add_reload_trigger "$NAME"
++	procd_add_raw_trigger "interface.*.up" 2000 /etc/init.d/$NAME reload
+ }
