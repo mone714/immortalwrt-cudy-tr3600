@@ -33,9 +33,11 @@ function payload(element) {
 	return text;
 }
 
+// Routers are known by their 5 GHz address. Where one phy has both bands, the kernel
+// also lists the 2.4 GHz beacons that the main Wi-Fi hears.
 function marked(list) {
 	const lines = [];
-	for (let entry in list)
+	for (let entry in filter(list, entry => entry.bss?.frequency >= 5000))
 		for (let element in entry.bss?.information_elements) {
 			const text = payload(element);
 			if (text)

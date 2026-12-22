@@ -3830,8 +3830,8 @@ class Scan(MeshShell):
     BSSID = [':'.join(['02', '00', '00', '00', '00', f'{n:02x}']) for n in range(16)]
     DONE = {'cmd': 34, 'msg': {'dev': 'phy0.1-ap0'}}
 
-    def bss(self, number, *elements, signal=-4850):
-        return {'bss': {'bssid': self.BSSID[number], 'signal_mbm': signal, 'frequency': 5180, 'information_elements': [
+    def bss(self, number, *elements, signal=-4850, frequency=5180):
+        return {'bss': {'bssid': self.BSSID[number], 'signal_mbm': signal, 'frequency': frequency, 'information_elements': [
             {'type': 0, 'data': 'Home; "x"'}, *({'type': kind, 'data': data} for kind, data in elements)]}}
 
     def scan(self, *bss, events=(DONE,), triggers=(None,), problem=None, dev='phy0.1-ap0'):
@@ -3852,6 +3852,11 @@ class Scan(MeshShell):
             self.bss(8, (221, '\x00Pr1'), (221, '\x02TRm1;fresh;tr3000'), (221, 'x')), self.bss(10, (221, '\x02TRm' + invite), signal=-7100))
         self.assertEqual((result.returncode, result.stderr), (0, ''))
         self.assertEqual(result.stdout, f'{self.BSSID[8]}\t-48\t1;fresh;tr3000\n{self.BSSID[10]}\t-71\t{invite}\n')
+
+    def test_a_router_is_listed_by_its_5_ghz_address_only(self):
+        mark = (221, '\x02TRm1;fresh;tr3000')
+        result = self.scan(self.bss(1, mark, frequency=2412), self.bss(2, mark, frequency=5200), self.bss(3, mark, frequency=None))
+        self.assertEqual((result.returncode, result.stdout), (0, f'{self.BSSID[2]}\t-48\t1;fresh;tr3000\n'))
 
     def test_nobody_around_is_not_an_error(self):
         result = self.scan()
