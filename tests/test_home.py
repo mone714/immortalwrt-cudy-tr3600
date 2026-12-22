@@ -50,7 +50,7 @@ global.CONNECT = (socket, timeout) => {
 	opened++;
 	timeouts[timeout ?? 30] = true;
 	return {
-		call: (object, method, args) => object == 'network.interface'
+		call: (object, method, args) => object == 'usteer' ? FAKE.usteer?.[method] : object == 'network.interface'
 			? FAKE.interfaces && { interface: FAKE.interfaces } : FAKE.modes && { 'link-supported': FAKE.modes[args.name] },
 		disconnect: () => { opened--; }
 	};
@@ -422,7 +422,7 @@ user:
                          [('2g', 40), ('5g', 160), ('eth1', None)])
         self.assertEqual(result['devices'], [{
             'mac': PHONE, 'ips': ['192.168.10.30', '2001:db8::c'], 'name': None, 'link': '5g', 'signal': -48,
-            'rate': 2882, 'down': 900, 'up': 70, 't': 100000}])
+            'rate': 2882.3, 'down': 900, 'up': 70, 't': 100000}])
 
     def test_multi_link_access_point(self):
         self.wireless()
@@ -455,41 +455,98 @@ user:
                    json.dumps({'version': 3, 'records': {'mac:' + PC.lower(): {'alias': '书房电脑'}, 'mac:' + NAS.lower(): {}}}))
         self.assertEqual([names()[PC], names()[NAS]], ['书房电脑', 'ethers-nas'])
 
-    def mesh(self, reported=True):
-        """A satellite that uses NAS and GONE in the LAN and PHONE for its backhaul."""
+    def mesh(self, port='phy0.1-ap1.sta1', usteer=True, wired=()):
+        """A satellite that uses NAS and GONE in the LAN and PHONE for its backhaul, with PC behind it."""
         self.wireless()
-        self.state['radios'][1]['ssid'] = 'TR-MESH-1'
-        self.state['fdb'] = [bridged(mac, 'phy0.1-ap0.sta1') for mac in (NAS, GONE, PC)]
-        self.write('sys/class/net/br-lan/brif/phy0.1-ap0.sta1/state', '3')
-        self.write('sys/class/net/phy0.1-ap0.sta1/phy80211/name', 'phy0')
-        self.state['neighbours'] = [neighbour('192.168.10.20', NAS), neighbour('fd00::20', GONE), neighbour('192.168.10.10', PC)]
+        self.state['stations'] = {'phy0.1-ap1.sta1': [{'mac': PHONE.lower(), 'sta_info': {
+            'signal': -48, 'tx_bytes64': 900, 'rx_bytes64': 70, 'tx_bitrate': {'bitrate32': 12009}}}]}
+        # The kernel lists the interface of the satellite first, without the name of the network.
+        for name, kind, ssid in (('phy0.1-ap1', 3, 'TR-MESH-1'), ('phy0.1-ap1.sta1', 4, None)):
+            self.state['radios'].insert(0, {'ifname': name, 'iftype': kind, 'wiphy_freq': 5180, 'channel_width': 3, 'ssid': ssid})
+            self.write(f'sys/class/net/br-lan/brif/{name}/state', '3')
+            self.write(f'sys/class/net/{name}/phy80211/name', 'phy0')
+        self.state['fdb'] = [bridged(mac, port) for mac in (NAS, GONE, PC)]
+        self.state['neighbours'] = [neighbour('192.168.10.20', NAS), neighbour('fd00::20', GONE), neighbour('fe80::20', GONE), neighbour('192.168.10.10', PC)]
         self.state['uci']['tr3600_mesh'] = {
             'main': {'.type': 'main', 'backhaul_ssid': 'TR-MESH-1'},
-            'sat': {'.type': 'satellite', '.name': 'sat', 'name': 'cudy-tr3000-0abc', 'mac': NAS.lower()}}
+            'sat': {'.type': 'satellite', '.name': 'sat', 'name': 'cudy-tr3000-0abc', 'model': 'tr3000', 'mac': NAS.lower()}}
         self.write('etc/tr3600-mesh/sat.ip', '192.168.10.20\n')
-        if reported:
-            self.write('var/run/tr3600-mesh/sat.json', json.dumps({'macs': ','.join([NAS, PHONE, GONE]).lower()}))
+        self.report(wired=wired)
+        self.state['usteer'] = {
+            'remote_hosts': {'192.168.10.20': {'id': 1}}, 'remote_info': {'192.168.10.20#hostapd.phy1-ap0': {'freq': 5180}},
+            'get_clients': {PC.lower(): {'192.168.10.20#hostapd.phy1-ap0': {'connected': True, 'signal': -54}, 'hostapd.phy0.1-ap0': {'connected': False, 'signal': -60}}}
+        } if usteer else {}
 
-    def test_a_satellite_is_one_device_with_its_name(self):
-        self.mesh()
-        satellite, other = sorted(self.run_steps()[0]['devices'], key=lambda device: device['mac'], reverse=True)
-        self.assertEqual({key: satellite[key] for key in ('mac', 'name', 'satellite', 'ips', 'link', 'signal', 'rate')},
-                         {'mac': NAS, 'name': 'cudy-tr3000-0abc', 'satellite': True, 'ips': ['192.168.10.20', 'fd00::20'], 'link': '5g', 'signal': -48, 'rate': 2882})
-        # Not the traffic of everything behind it
-        self.assertNotEqual(satellite.get('down'), 900)
-        self.assertEqual((other['mac'], other['name'], other['ips'], 'satellite' in other), (PC, None, ['192.168.10.10'], False))
+    def report(self, seen=3590, online=True, macs=(NAS, PHONE, GONE), wired=()):
+        # Written by the program itself: a container may cache files rewritten on the host.
+        (self.root / 'var/run/tr3600-mesh').mkdir(parents=True, exist_ok=True)
+        self.state['files']['/var/run/tr3600-mesh/sat.json'] = (json.dumps({'seen': seen, 'online': online, 'macs': ','.join(macs).lower(), 'wired': ','.join(wired).lower()}))
 
-    def test_a_satellite_on_a_cable_is_a_wired_device(self):
+    def test_a_satellite_and_what_is_behind_it(self):
         self.mesh()
-        self.state['fdb'] = [bridged(mac, 'eth1') for mac in (NAS, GONE)]
-        satellite = [device for device in self.run_steps()[0]['devices'] if device.get('satellite')]
-        self.assertEqual([(device['link'], 'signal' in device, 'rate' in device) for device in satellite], [('eth1', False, False)])
+        result, = self.run_steps()
+        self.assertEqual(result['satellites'], [{'id': NAS, 'name': 'cudy-tr3000-0abc', 'model': 'tr3000', 'online': True,
+                                                 'ips': ['192.168.10.20', 'fd00::20'], 'link': '5g', 'signal': -48, 'rate': 1200.9}])
+        device, = result['devices']
+        self.assertEqual([device[key] for key in ('mac', 'ips', 'via', 'link', 'signal')], [PC, ['192.168.10.10'], NAS, '5g', -54])
+        self.assertEqual(result['role'], 'main')
+        self.assertEqual([link['id'] for link in result['links']], ['2g', '5g', 'eth1'])
+
+    def test_a_device_that_comes_back_to_the_main_router(self):
+        self.mesh()
+        home = {'phy0.1-ap0': [{'mac': PC.lower(), 'sta_info': {'signal': -40}}]}
+        away, here = self.run_steps({}, {'stations': {**self.state['stations'], **home}, 'clock': 102000})
+        self.assertEqual([[(device.get('via'), device['link']) for device in result['devices']] for result in (away, here)], [[(NAS, '5g')], [(None, '5g')]])
+
+    def test_a_device_plugged_into_a_satellite(self):
+        self.mesh()
+        self.state['usteer']['get_clients'] = {}
+        # Whatever comes over the backhaul is there, before any report tells of it.
+        self.assertEqual([(d.get('via'), d['link']) for d in self.run_steps()[0]['devices']], [(NAS, 'wired')])
+        # A cable may be shared with others, on a switch.
+        for wired, wanted in (((PC,), (NAS, 'wired')), ((), (None, 'eth1'))):
+            self.mesh(port='eth1', wired=wired)
+            self.state['usteer']['get_clients'] = {}
+            self.assertEqual([(d.get('via'), d['link']) for d in self.run_steps()[0]['devices']], [wanted])
+
+    def test_a_satellite_on_a_cable(self):
+        self.mesh(port='eth1')
+        result, = self.run_steps()
+        satellite, = result['satellites']
+        self.assertEqual([satellite['online'], satellite['link'], satellite['speed'], 'signal' in satellite], [True, 'wired', 1000, False])
+        self.assertEqual([(d['via'], d['link']) for d in result['devices']], [(NAS, '5g')])
+
+    def test_a_satellite_that_is_gone(self):
+        self.mesh()
+        self.state['usteer']['remote_hosts'] = {'192.168.10.99': {}}
+        self.assertFalse(self.run_steps()[0]['satellites'][0]['online'])
+        self.mesh()
+        self.state['fdb'], self.state['neighbours'], self.state['stations'] = [], [], {}
+        satellite, = self.run_steps()[0]['satellites']
+        self.assertEqual([satellite['name'], satellite['online'], satellite['ips'], 'link' in satellite], ['cudy-tr3000-0abc', False, ['192.168.10.20'], False])
+
+    def test_without_usteer_the_reports_tell(self):
+        for changes, online in (({}, True), ({'online': False}, False), ({'seen': 3000}, False)):
+            self.mesh(usteer=False)
+            self.report(**changes)
+            self.assertEqual(self.run_steps()[0]['satellites'][0]['online'], online, changes)
 
     def test_a_satellite_that_does_not_report_its_addresses(self):
-        self.mesh(reported=False)
+        self.mesh()
         self.state['uci']['tr3600_mesh']['sat']['mac'] = PC.replace('0A', 'FF').lower()
-        satellite = [device for device in self.run_steps()[0]['devices'] if device.get('satellite')]
-        self.assertEqual([(device['name'], device['ips']) for device in satellite], [('cudy-tr3000-0abc', ['192.168.10.20'])])
+        self.state['files']['/var/run/tr3600-mesh/sat.json'] = '{'
+        self.state['fdb'] = self.state['fdb'][:1]
+        result, = self.run_steps()
+        self.assertEqual([s['ips'] for s in result['satellites']], [['192.168.10.20']])
+        self.assertNotIn(NAS, [device['mac'] for device in result['devices']])
+
+    def test_without_a_mesh_nobody_is_asked(self):
+        self.wired(PC)
+        self.state['usteer'] = {'remote_hosts': 'not asked'}
+        result, = self.run_steps()
+        self.assertEqual((result['satellites'], result['role']), ([], None))
+        self.state['uci']['tr3600_mesh'] = {'node': {'.type': 'node', 'state': 'satellite'}}
+        self.assertEqual(self.run_steps()[0]['role'], 'satellite')
 
     def test_many_devices(self):
         macs = [':'.join(['02', '00', '00', '00', '01', f'{n:02X}']) for n in range(60)]
@@ -886,11 +943,12 @@ class Page(unittest.TestCase):
         page = (FILES / 'www/luci-static/resources/view/tr3600-home.js').read_text(encoding='utf-8')
         source = page[page.index('function fillRow('):page.index('function updateGroup(')]
         devices = [{'name': 'phone', 'ips': ['192.168.10.30', 'fd00::30'], 'mac': PHONE, 'rate': 2882.4, 'signal': -48},
-                   {'name': 'pc', 'ips': ['192.168.10.10'], 'mac': PC}, {'name': None, 'ips': ['192.168.10.20'], 'mac': NAS, 'rate': 100}, {'name': 'new', 'ips': [], 'mac': GONE}]
-        code = f"""const text = (key, value) => {{ if (key == '.detail') shown = value; }}, html = () => 0, bps = () => 0; let shown; {source}
+                   {'name': 'pc', 'ips': ['192.168.10.10'], 'mac': PC}, {'name': None, 'ips': ['192.168.10.20'], 'mac': NAS, 'rate': 100}, {'name': 'new', 'ips': [], 'mac': GONE},
+                   {'name': 'nas', 'ips': ['192.168.10.40'], 'mac': NAS, 'via': GONE, 'link': 'wired'}]
+        code = f"""const text = (key, value) => {{ if (key == '.detail') shown = value; }}, html = () => 0, bps = () => 0, PLACES = {{ wired: '网口' }}; let shown; {source}
             console.log(JSON.stringify({json.dumps(devices)}.map(device => {{ const item = {{ querySelector: key => key }}; fillRow(item, device); return [shown, item.title]; }})));"""
         shown = json.loads(subprocess.run(['node', '-e', code], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual([detail for detail, _ in shown], ['192.168.10.30', '192.168.10.10', NAS, GONE])
+        self.assertEqual([detail for detail, _ in shown], ['192.168.10.30', '192.168.10.10', NAS, GONE, '192.168.10.40 · 网口'])
         self.assertEqual(shown[0][1], f'phone\n192.168.10.30\nfd00::30\n{PHONE}\n信号 -48 dBm\n连接速率 2882 Mbps')
 
     def test_rare_samples_still_give_a_speed(self):

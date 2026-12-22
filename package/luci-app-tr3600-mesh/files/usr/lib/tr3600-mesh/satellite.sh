@@ -484,6 +484,22 @@ satellite_number() {
 # Every address this router may use in the LAN, so that the main router shows them as one device.
 satellite_macs() { cat /sys/class/net/*/address 2>/dev/null | sort -u | grep -v '^00:00:00:00:00:00$' | head -n 16 | tr '\n' ',' | sed 's/,$//'; }
 
+# The devices plugged into this router: the wireless ones are known to the main router
+# through usteer. The port that leads to the main router has all of its devices as well.
+satellite_wired() {
+	local gateway up port number
+	gateway=$(ip -4 route show default dev br-lan 2>/dev/null | awk '{ print $3; exit }')
+	[ -z "$gateway" ] || gateway=$(ip -4 neigh show "$gateway" dev br-lan 2>/dev/null | awk '{ for (n = 1; n < NF; n++) if ($n == "lladdr") print $(n + 1) }')
+	[ -n "$gateway" ] || return 0
+	up=$(brctl showmacs br-lan 2>/dev/null | awk -v mac="$gateway" '$2 == mac { print $1; exit }')
+	for port in /sys/class/net/br-lan/brif/*; do
+		port=${port##*/}
+		[ ! -e "/sys/class/net/$port/phy80211" ] && number=$(($(cat "/sys/class/net/$port/brport/port_no" 2>/dev/null))) &&
+			[ "$number" != 0 ] && [ -n "$up" ] && [ "$number" != "$up" ] || continue
+		brctl showmacs br-lan | awk -v port="$number" '$1 == port && $3 == "no" { print $2 }'
+	done | sort -u | head -n 40 | tr '\n' ',' | sed 's/,$//'
+}
+
 # satellite_clock <seconds since 1970>: set the clock by the main router. Time servers may
 # not answer from here, as with a proxy on the main router that hands out fake addresses.
 # A router that does not know the time since its start is behind, so never go back.
@@ -515,10 +531,10 @@ satellite_report() {
 		# got here, so if not over this port, then over a cable.
 		[ "$(cat "/sys/class/net/$ifname/brport/state" 2>/dev/null)" != 3 ] || backhaul=wireless
 	fi
-	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s,"macs":"%s"}\n' \
+	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s,"macs":"%s","wired":"%s"}\n' \
 		"$(uci -q get tr3600_mesh.node.bssid | tr -d ':')" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$applied" "$backhaul" \
 		"$(printf '%s\n' "$link" | satellite_number signal)" "$(printf '%s\n' "$link" | satellite_number 'rx bitrate')" \
-		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients" "$(satellite_macs)"
+		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients" "$(satellite_macs)" "$(satellite_wired)"
 }
 
 # Back to a fresh router. Never for one that is not in a mesh: it would lose the settings of its owner.

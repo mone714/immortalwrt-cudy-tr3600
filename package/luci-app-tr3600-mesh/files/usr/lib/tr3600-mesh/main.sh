@@ -607,7 +607,7 @@ main_report() {
 	local LC_ALL=C report name
 	report=$(head -c 2049)
 	[ "${#report}" -le 2048 ] || return 1
-	for name in model hostname applied backhaul signal rx_rate tx_rate clients macs; do
+	for name in model hostname applied backhaul signal rx_rate tx_rate clients macs wired; do
 		printf '%s=%s\n' "$name" "$(printf '%s\n' "$report" | jsonfilter -q -l 1 -e "@.$name" 2>/dev/null | head -n 1)"
 	done | awk '
 		function text(name, good) { return "\"" name "\":\"" (good ? got[name] : "") "\"," }
@@ -620,7 +620,7 @@ main_report() {
 		END {
 			if (got["backhaul"] !~ /^(wired|wireless)$/ || got["applied"] != "" && (length(got["applied"]) != 32 || got["applied"] ~ /[^0-9a-f]/)) exit 1
 			print text("model", got["model"] ~ /^tr3[06]00$/) text("hostname", length(got["hostname"]) <= 63 && got["hostname"] !~ /[^A-Za-z0-9-]/) \
-				text("applied", 1) text("backhaul", 1) number("signal") "," number("rx_rate") "," number("tx_rate") "," number("clients") ",\"macs\":\"" addresses(got["macs"]) "\""
+				text("applied", 1) text("backhaul", 1) number("signal") "," number("rx_rate") "," number("tx_rate") "," number("clients") ",\"macs\":\"" addresses(got["macs"]) "\",\"wired\":\"" addresses(got["wired"]) "\""
 		}'
 }
 

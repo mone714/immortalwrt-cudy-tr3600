@@ -1879,7 +1879,7 @@ esac""")
         addresses = {path.read_text().strip() for path in (self.root / 'sys/class/net').glob('*/address')} - {'00:00:00:00:00:00'}
         self.assertGreater(len(addresses), 1)
         self.assertEqual(self.report(), {'id': self.OWN.replace(':', ''), 'model': 'tr3000', 'hostname': 'a"b\\c', 'applied': 'f' * 32, 'backhaul': 'wireless',
-                                         'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3, 'macs': ','.join(sorted(addresses))})
+                                         'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3, 'macs': ','.join(sorted(addresses)), 'wired': ''})
 
     def test_report_says_wired_when_backhaul_port_is_blocked(self):
         for state, expected in (('4', 'wired'), ('3', 'wireless')):
@@ -1889,6 +1889,22 @@ esac""")
         self.radio(sta=None)
         report = self.report()
         self.assertEqual((report['backhaul'], report['signal'], report['rx_rate'], report['clients']), ('wired', None, None, 0))
+
+    def test_devices_on_the_ports_are_reported(self):
+        main, device, phone, own = (':'.join(['02', '00', '00', '00', '01', n]) for n in ('01', '02', '03', '04'))
+        for number, port in enumerate(('eth0', 'eth1', 'phy1-ap0', 'phy1-sta0'), 1):
+            self.write(f'sys/class/net/br-lan/brif/{port}/state', '3')
+            self.write(f'sys/class/net/{port}/brport/port_no', hex(number) + '\n')
+        for port in ('phy1-ap0', 'phy1-sta0'):
+            (self.root / f'sys/class/net/{port}/phy80211').mkdir(parents=True, exist_ok=True)
+        self.tool('ip', f'case "$*" in *route*) echo "default via 192.168.1.1 proto static" ;; *neigh*) echo "192.168.1.1 lladdr {main} DELAY" ;; esac')
+        for up, wanted in ((4, device), (2, device), (1, '')):
+            # The port to the main router has everything that is there as well.
+            self.tool('brctl', f"printf 'port no\\tmac addr\\tis local?\\tageing timer\\n  {up}\\t{main}\\tno\\t0.1\\n  1\\t{device}\\tno\\t0.1\\n  3\\t{phone}\\tno\\t0.1\\n  1\\t{own}\\tyes\\t0.1\\n'")
+            with self.subTest(up=up):
+                self.assertEqual(self.report()['wired'], wanted)
+        self.tool('ip')
+        self.assertEqual(self.report()['wired'], '')
 
     def test_clock_follows_the_main_router_but_never_back(self):
         self.tool('date', 'case "$1" in +%s) echo 1765794000 ;; esac')
@@ -2506,7 +2522,7 @@ class Manage(MainRouter):
     FORMED = {**MainRouter.FORMED, 'wireless.mesh_bh': 'wifi-iface', 'wireless.mesh_bh.device': 'radio1'}
     OTHER = {f'tr3600_mesh.{SECOND}': 'satellite', f'tr3600_mesh.{SECOND}.name': 'cudy-tr3600-0abd', f'tr3600_mesh.{SECOND}.model': 'tr3600',
              f'tr3600_mesh.{SECOND}.hostkey': 'ssh-ed25519 AAAAhost'}
-    REPORT = {'id': MainRouter.ID, 'model': 'tr3000', 'hostname': MainRouter.NAME, 'applied': '@', 'backhaul': 'wireless', 'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3, 'macs': ','.join(':'.join(['02', '00', '00', '00', '00', n]) for n in ('0a', '0b'))}
+    REPORT = {'id': MainRouter.ID, 'model': 'tr3000', 'hostname': MainRouter.NAME, 'applied': '@', 'backhaul': 'wireless', 'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3, 'macs': ','.join(':'.join(['02', '00', '00', '00', '00', n]) for n in ('0a', '0b')), 'wired': ''}
     DEFAULT_DFS = {'downgraded': False, 'home': '', 'auto': False}
     # Each address has a folder with what is there: its report, in which @ stands for the hash of its settings.
     ANSWERS = r"""
@@ -2759,7 +2775,7 @@ class Manage(MainRouter):
         shown = self.shown()
         self.assertEqual({key: shown[key] for key in ('hostname', 'signal', 'rx_rate', 'tx_rate', 'clients', 'model', 'macs')},
                          {'hostname': '', 'signal': None, 'rx_rate': None, 'tx_rate': None, 'clients': None, 'model': '', 'macs': ''})
-        self.assertEqual((shown['online'], len(shown)), (True, 14))
+        self.assertEqual((shown['online'], len(shown)), (True, 15))
         self.assertEqual(self.main('main_report', stdin=json.dumps({**self.REPORT, 'applied': ''})).returncode, 0)
         for text in ('', 'x', '{}', '[]', json.dumps({**self.REPORT, 'backhaul': 'x'}), json.dumps({**self.REPORT, 'applied': 'F' * 32}), json.dumps(self.REPORT) + ' ' * 3000):
             with self.subTest(text=text[:60]):

@@ -13,7 +13,7 @@ import { NET, ask, connection_kind, default_device, line_in_use, lines, load, no
 const MAC = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 // Neighbour states, linux/neighbour.h
 const CONFIRMED = 0x02 | 0x08 | 0x10, STALE = 0x04, UNUSABLE = 0x01 | 0x20 | 0x40, PERMANENT = 0x80;
-const AP = 3;
+const AP = 3, AP_VLAN = 4;
 // enum nl80211_chan_width, in MHz
 const WIDTHS = [ 20, 20, 40, 80, 160, 160, 5, 10, 1, 2, 4, 8, 16, 320 ];
 
@@ -199,13 +199,17 @@ function exit_line(uci, interfaces) {
 	};
 }
 
+function band_of(frequency) {
+	return frequency < 3000 ? '2g' : frequency < 5925 ? '5g' : '6g';
+}
+
 function band(radio) {
 	const links = radio.mlo_links ?? [];
 	if (length(links) > 1)
 		return { id: 'mlo', width: max(...map(links, link => WIDTHS[link.channel_width] ?? 0)) };
 	const source = links[0] ?? radio, frequency = source.wiphy_freq;
 	return frequency && {
-		id: frequency < 3000 ? '2g' : frequency < 5925 ? '5g' : '6g', width: WIDTHS[source.channel_width]
+		id: band_of(frequency), width: WIDTHS[source.channel_width]
 	};
 }
 
@@ -238,23 +242,47 @@ function device_names(uci) {
 	return { names, addresses };
 }
 
+// Addresses as a report has them: "a,b,c"
+function listed(value) {
+	const found = {};
+	for (let mac in type(value) == 'string' ? split(value, ',') : [])
+		if (match(uc(mac), MAC))
+			found[uc(mac)] = true;
+	return found;
+}
+
 // The satellites of a mesh, see luci-app-tr3600-mesh. Each has several MAC addresses
 // (ports, access points, backhaul) and uses more than one of them; it reports them all.
+// The reports are up to a minute old. Which wireless device is at which router is known
+// at once: usteer of each router tells the others every second.
 function satellites(uci) {
 	const found = [];
 	uci.foreach('tr3600_mesh', 'satellite', item => {
-		const id = item['.name'], ip = text(`/etc/tr3600-mesh/${id}.ip`), macs = {};
-		let reported;
+		const id = item['.name'], ip = text(`/etc/tr3600-mesh/${id}.ip`);
+		let report = {};
 		try {
-			reported = json(readfile(`/var/run/tr3600-mesh/${id}.json`)).macs;
+			report = json(readfile(`/var/run/tr3600-mesh/${id}.json`)) ?? {};
 		}
 		catch (e) {}
-		for (let mac in [ item.mac, item.bssid, ...split(reported ?? '', ',') ])
-			if (match(uc(mac ?? ''), MAC))
-				macs[uc(mac)] = true;
-		push(found, { id: uc(item.mac ?? item.bssid ?? id), name: item.name, macs, ip: iptoarr(ip ?? '') ? ip : null, reported: !!reported });
+		push(found, {
+			name: item.name ?? id, model: item.model, macs: { ...listed(item.mac), ...listed(item.bssid), ...listed(report.macs) },
+			ip: iptoarr(ip ?? '') ? ip : null, reported: !!report.macs, wired: listed(report.wired),
+			online: !!report.online && int(text('/proc/uptime')) - (report.seen ?? 0) < 180, ips: []
+		});
 	});
-	return found;
+	if (!length(found))
+		return { list: found, clients: {} };
+	const hosts = ask('usteer', 'remote_hosts'), radios = hosts && ask('usteer', 'remote_info'), clients = {};
+	if (hosts && length(hosts))
+		for (let item in found)
+			item.online = !!item.ip && exists(hosts, item.ip);
+	for (let mac, nodes in radios && length(radios) ? ask('usteer', 'get_clients') : {})
+		for (let name, state in nodes) {
+			const at = split(name, '#'), satellite = length(at) == 2 && state.connected && filter(found, item => item.ip == at[0])[0];
+			if (satellite && radios[name]?.freq)
+				clients[uc(mac)] = { satellite, link: band_of(radios[name].freq), signal: state.signal };
+		}
+	return { list: found, clients };
 }
 
 function lan(uci, interfaces, wan) {
@@ -275,9 +303,21 @@ function lan(uci, interfaces, wan) {
 		for (let name in bridge ? map(glob(`${NET}/${network}/brif/*`), path => basename(path)) : [ network ])
 			members[name] = true;
 
-	const read = now(), backhaul = uci.get('tr3600_mesh', 'main', 'backhaul_ssid'), backhauls = {}, mesh = satellites(uci);
-	for (let radio in nl80211(NL.NL80211_CMD_GET_INTERFACE, NL.NLM_F_DUMP))
-		if (radio.iftype == AP && members[radio.ifname]) {
+	const read = now(), backhaul = uci.get('tr3600_mesh', 'main', 'backhaul_ssid'), mesh = satellites(uci), uplinks = {};
+	const wireless_devices = nl80211(NL.NL80211_CMD_GET_INTERFACE, NL.NLM_F_DUMP);
+	const hidden = map(filter(wireless_devices, radio => backhaul && radio.ssid == backhaul), radio => radio.ifname);
+	for (let radio in wireless_devices) {
+		// Each satellite has an interface of its own below the hidden access point.
+		if (radio.iftype in [ AP, AP_VLAN ] && replace(radio.ifname, /\.sta[0-9]+$/, '') in hidden) {
+			const type = band(radio);
+			if (type)
+				radios[radio.ifname] = type.id;
+			for (let station in type ? nl80211(NL.NL80211_CMD_GET_STATION, NL.NLM_F_DUMP, { dev: radio.ifname }) : []) {
+				const info = station.sta_info, rate = info?.tx_bitrate;
+				uplinks[uc(station.mac)] = { link: type.id, signal: info?.signal ?? info?.signal_avg, rate: (rate?.bitrate32 ?? rate?.bitrate ?? 0) / 10.0 || null };
+			}
+		}
+		else if (radio.iftype == AP && members[radio.ifname]) {
 			const type = band(radio);
 			if (!type)
 				continue;
@@ -286,15 +326,14 @@ function lan(uci, interfaces, wan) {
 			links[type.id].width = max(links[type.id].width, type.width ?? 0);
 			for (let station in nl80211(NL.NL80211_CMD_GET_STATION, NL.NLM_F_DUMP, { dev: radio.ifname })) {
 				const info = station.sta_info, rate = info?.tx_bitrate;
-				if (backhaul && radio.ssid == backhaul)
-					backhauls[uc(station.mac)] = true;
 				stations[uc(station.mac)] = {
 					link: type.id, signal: info?.signal ?? info?.signal_avg,
-					rate: (rate?.bitrate32 ?? rate?.bitrate ?? 0) / 10 || null,
+					rate: (rate?.bitrate32 ?? rate?.bitrate ?? 0) / 10.0 || null,
 					down: info?.tx_bytes64 ?? info?.tx_bytes, up: info?.rx_bytes64 ?? info?.rx_bytes, t: read
 				};
 			}
 		}
+	}
 	for (let name in members) {
 		// A repeater on WDS appears as its own port below the access point.
 		const parent = radios[replace(name, /\.sta[0-9]+$/, '')];
@@ -337,20 +376,27 @@ function lan(uci, interfaces, wan) {
 	track(hosts, routers);
 
 	const known = cached('names', 15, () => device_names(uci)), devices = [], placed = {};
+	// First the satellites themselves, as others are behind their ports.
+	for (let item in mesh.list) {
+		item.id = keys(item.macs)[0] ?? item.name;
+		for (let mac, neighbour in item.reported ? {} : neighbours)
+			if (item.ip && item.ip in neighbour.ips)
+				item.macs[mac] = true;
+		for (let mac in keys(item.macs)) {
+			item.port ??= fdb[mac];
+			item.uplink ??= uplinks[mac];
+			item.alias ??= known.names[mac];
+			push(item.ips, ...(neighbours[mac]?.ips ?? []));
+		}
+	}
 	for (let mac in uniq([ ...keys(stations), ...keys(neighbours), ...keys(fdb) ])) {
+		if (uplinks[mac] || length(filter(mesh.list, item => item.macs[mac])))
+			continue;
 		const station = stations[mac], neighbour = neighbours[mac];
 		const leased = map(filter(leases, lease => lease.mac == mac), lease => lease.ip);
 		const all = uniq([ ...leased, ...(neighbour?.ips ?? []) ]);
 		const v6 = filter(all, ip => index(ip, ':') >= 0), global = filter(v6, ip => !match(ip, /^fe80:/i));
 		const ips = [ ...filter(all, ip => index(ip, ':') < 0), ...(length(global) ? global : v6) ];
-		const satellite = filter(mesh, item => item.macs[mac])[0] ??
-			filter(mesh, item => !item.reported && item.ip && item.ip in ips)[0];
-		// The counters of a backhaul are those of all devices behind the satellite.
-		if (backhauls[mac]) {
-			if (satellite)
-				satellite.radio = { link: station.link, signal: station.signal, rate: station.rate };
-			continue;
-		}
 		let place = station;
 		if (!station) {
 			// Offloaded traffic does not refresh the bridge table, so remember
@@ -362,35 +408,30 @@ function lan(uci, interfaces, wan) {
 			if (!name || !seen || !length(ips) || radios[name] && !match(name, /\.sta[0-9]+$/))
 				continue;
 			const total = totals[mac] ?? [ 0, 0 ];
+			// Everything behind the backhaul or the cable of a satellite comes in by its port.
+			const wireless = mesh.clients[mac], behind = radios[name]
+				? filter(mesh.list, item => item.port == name)[0] : filter(mesh.list, item => item.port == name && item.wired[mac])[0];
 			place = {
-				link: radios[name] ?? physical(name),
+				...(wireless ? { via: wireless.satellite.id, link: wireless.link, signal: wireless.signal }
+					: behind ? { via: behind.id, link: 'wired' } : { link: radios[name] ?? physical(name) }),
 				...(sampled != null ? { down: total[0], up: total[1], t: sampled } : {})
 			};
-		}
-		if (satellite) {
-			satellite.alias ??= known.names[mac];
-			satellite.ips = uniq([ ...(satellite.ips ?? []), ...ips ]);
-			// One of its addresses has the traffic, the others have none.
-			if (!satellite.place || (place.down ?? 0) + (place.up ?? 0) > (satellite.place.down ?? 0) + (satellite.place.up ?? 0))
-				satellite.place = place;
-			continue;
 		}
 		const named = filter(ips, ip => known.addresses[full(ip)])[0];
 		push(devices, { mac, ips, name: known.names[mac] ?? filter(leases, lease => lease.mac == mac && lease.name != '*')[0]?.name ?? (named && known.addresses[full(named)]), ...place });
 	}
-	for (let item in mesh)
-		if (item.place || item.radio) {
-			const ips = item.ips ?? [], v4 = filter(ips, ip => index(ip, ':') < 0);
-			push(devices, {
-				mac: item.id, name: item.alias ?? item.name, satellite: true,
-				// Leases of its other MAC addresses may still be there.
-				ips: [ ...(item.ip ? [ item.ip ] : v4), ...filter(ips, ip => index(ip, ':') >= 0) ],
-				// With a cable the backhaul stays connected, but is not in use.
-				...(item.radio && (!item.place || item.place.link == item.radio.link) ? item.radio : {}), ...(item.place ?? {})
-			});
-		}
 	ports = placed;
-	return { links: values(links), devices, connections: kinds };
+	const below = map(mesh.list, item => {
+		const cable = item.port && !radios[item.port] && port(item.port);
+		// With a cable the backhaul stays connected, but is not in use.
+		return {
+			id: item.id, name: item.alias ?? item.name, model: item.model, online: item.online && !!(cable || item.uplink),
+			ips: uniq([ ...(item.ip ? [ item.ip ] : filter(item.ips, ip => index(ip, ':') < 0)), ...filter(item.ips, ip => index(ip, ':') >= 0 && !match(ip, /^fe80:/i)) ]),
+			...(cable ? { link: 'wired', speed: cable.speed } : item.uplink ?? {})
+		};
+	});
+	return { links: values(links), devices, satellites: below, connections: kinds,
+		role: length(mesh.list) ? 'main' : uci.get('tr3600_mesh', 'node', 'state') == 'satellite' ? 'satellite' : null };
 }
 
 // One entry per USB disk; used and total cover its mounted partitions.

@@ -63,8 +63,9 @@ const PAGE = `<p class="msg" data-k="wait" role="status"></p>
 <div class="hd"><h2 data-k="title"></h2>
 <p class="bar" data-k="bar"><b data-k="state" role="status"></b><span>${icon('pc')}<span data-k="online"></span></span><span>${icon('clock')}已运行<span data-k="uptime"></span></span></p></div>
 <section class="p topo" data-k="topo"><svg class="w" data-k="svg" aria-hidden="true"></svg>
+<div class="sats" data-k="sats" hidden></div>
 <div class="up3">${node('wan', 'cable', '有线 WAN')}
-<div class="rt" data-k="router">${icon('router')}<b data-k="router_name"></b><span data-k="address"></span></div>
+<div class="rt" data-k="router">${icon('router')}<b data-k="router_name"></b><em class="role" data-k="role" hidden></em><span data-k="address"></span></div>
 ${node('usb', 'usb', 'USB 上网')}</div>
 <div class="gs" data-k="groups"></div><span class="chip" data-k="wanChip"></span><span class="chip" data-k="usbChip" title="USB 接口速率"></span>
 <p class="msg" data-k="msg" role="status"></p></section>
@@ -246,10 +247,61 @@ function arrange(id, devices) {
 	return order[id].map(mac => present.get(mac));
 }
 
+/* ---- satellites of a mesh, above the main router ---- */
+
+const PLACES = { wired: '网口', '6g': '6 GHz', '5g': '5 GHz', '2g': '2.4 GHz' };
+let satellites = [];
+
+function buildSatellites(list) {
+	satellites.forEach(satellite => satellite.chip.remove());
+	satellites = list.map(item => {
+		const box = document.createElement('div'), chip = document.createElement('span');
+		box.className = 'sat';
+		box.innerHTML = `<div class="sh">${icon('router')}<div><b></b><small></small></div><span class="role">子路由</span><span class="st"></span></div><div class="ls"></div>`;
+		chip.className = 'chip';
+		ui.msg.before(chip);
+		return { id: item.id, box, chip, name: box.querySelector('b'), address: box.querySelector('small'), state: box.querySelector('.st'), list: box.querySelector('.ls') };
+	});
+	ui.sats.replaceChildren(...satellites.map(satellite => satellite.box));
+	ui.sats.hidden = !list.length;
+	ui.sats.style.setProperty('--n', list.length);
+	wires.forEach(wire => wire.remove());
+	wires = [];
+}
+
+// What the line between the two routers is like: [ text, state ]
+function linkState(item) {
+	if (!item.online)
+		return ['离线', 'err'];
+	if (item.link == 'wired')
+		return [['有线回程', link(item.speed)].filter(Boolean).join(' · '), 'on'];
+	return [['无线回程', item.rate && `${Math.round(item.rate)} Mbps`, item.signal && `${item.signal} dBm`].filter(Boolean).join(' · '), item.signal < -72 ? 'weak' : 'on'];
+}
+
+function updateSatellite(satellite, item, all) {
+	const devices = item.online ? arrange(`sat ${item.id}`, all) : [], [label, state] = linkState(item);
+	text(satellite.name, item.name);
+	text(satellite.address, item.ips[0] ?? '');
+	const title = [item.name, ...item.ips].join('\n');
+	if (satellite.box.title !== title)
+		satellite.box.title = title;
+	text(satellite.state, item.online ? '在线' : '离线');
+	satellite.state.className = `st ${item.online ? 'okt' : 'badt'}`;
+	satellite.box.classList.toggle('off', !item.online);
+	text(satellite.chip, label);
+	satellite.chip.className = `chip ${state == 'err' ? 'err' : state == 'weak' ? 'weak' : ''}`;
+	satellite.line = state;
+	satellite.flow = { down: 0, up: 0 };
+	for (const device of devices)
+		for (const key in satellite.flow)
+			satellite.flow[key] += device.rate_now?.[key] ?? 0;
+	fillList(satellite, `sat ${item.id}`, devices, 4, item.online ? '没有设备' : '连接不上这台子路由');
+}
+
 function row(device) {
 	const item = document.createElement('div'), name = document.createElement('span'), detail = document.createElement('small');
-	const label = device.name || device.ips[0] || device.mac, wireless = !!BANDS[device.link];
-	const kind = device.satellite ? 'wifi' : KINDS.find(([, pattern]) => pattern.test(device.name ?? ''))?.[0] ?? (wireless ? 'wifi' : 'cable');
+	const label = device.name || device.ips[0] || device.mac, wireless = device.link != 'wired' && !!BANDS[device.link];
+	const kind = KINDS.find(([, pattern]) => pattern.test(device.name ?? ''))?.[0] ?? (wireless ? 'wifi' : 'cable');
 	item.className = 'dv';
 	item.innerHTML = icon(kind);
 	name.className = 'n';
@@ -267,7 +319,8 @@ function row(device) {
 
 function fillRow(item, device) {
 	const label = device.name || device.ips[0] || device.mac;
-	text(item.querySelector('.detail'), label == device.ips[0] ? device.mac : device.ips[0] ?? device.mac);
+	const place = device.via && PLACES[device.link];
+	text(item.querySelector('.detail'), (label == device.ips[0] ? device.mac : device.ips[0] ?? device.mac) + (place ? ` · ${place}` : ''));
 	const title = [device.name, ...device.ips, device.mac, device.signal && `信号 ${device.signal} dBm`, device.rate && `连接速率 ${Math.round(device.rate)} Mbps`].filter(Boolean).join('\n');
 	if (item.title !== title)
 		item.title = title;
@@ -277,7 +330,6 @@ function fillRow(item, device) {
 
 function updateGroup(group, info, all) {
 	const devices = arrange(group.id, all), width = root.offsetWidth, cap = width <= 760 ? 4 : width >= 2000 ? 8 : 6;
-	const more = devices.length > cap + 1, shown = more && !open.has(group.id) ? devices.slice(0, cap) : devices;
 	text(group.title, info.name);
 	text(group.note, info.label);
 	text(group.chip, info.label);
@@ -291,23 +343,28 @@ function updateGroup(group, info, all) {
 			group.flow[key] += device.rate_now[key];
 	group.on = info.on && devices.length > 0;
 	html(group.rate, !devices.length ? '' : known.length ? both(group.flow) : both());
+	fillList(group, group.id, devices, cap, '没有设备');
+}
 
-	const key = JSON.stringify([shown.map(device => [device.mac, device.name, device.ips[0]]), more && devices.length, more && open.has(group.id)]);
+// The rows of a group or a satellite, the last ones folded away if there are many
+function fillList(group, id, devices, cap, empty) {
+	const more = devices.length > cap + 1, shown = more && !open.has(id) ? devices.slice(0, cap) : devices;
+	const key = JSON.stringify([shown.map(device => [device.mac, device.name, device.ips[0]]), more && devices.length, more && open.has(id), empty]);
 	if (group.key !== key) {
 		const focused = group.list.contains(document.activeElement);
 		group.key = key;
 		group.list.replaceChildren(...shown.map(row));
 		if (!devices.length)
-			group.list.innerHTML = '<div class="none">没有设备</div>';
+			group.list.innerHTML = `<div class="none">${empty}</div>`;
 		if (more) {
 			const button = document.createElement('button');
 			button.type = 'button';
 			button.className = 'more';
-			button.setAttribute('aria-expanded', open.has(group.id));
-			button.textContent = open.has(group.id) ? '收起' : `展开其余 ${devices.length - cap} 台`;
+			button.setAttribute('aria-expanded', open.has(id));
+			button.textContent = open.has(id) ? '收起' : `展开其余 ${devices.length - cap} 台`;
 			button.onclick = () => {
-				if (!open.delete(group.id))
-					open.add(group.id);
+				if (!open.delete(id))
+					open.add(id);
 				remember(OPEN, [...open].join(' ').trim());
 				update();
 			};
@@ -404,6 +461,14 @@ function updateTopology() {
 	const active = activeLine(), list = listLinks();
 	if (list.map(item => item.id).join() != groups.map(group => group.id).join())
 		buildGroups(list);
+	const mesh = status.satellites ?? [], role = { main: '主路由', satellite: '子路由' }[status.role] ?? '';
+	if (mesh.map(item => item.id).join() != satellites.map(item => item.id).join())
+		buildSatellites(mesh);
+	text(ui.role, role);
+	ui.role.hidden = !role;
+	const above = new Set(mesh.map(item => item.id)), at = id => status.devices.filter(device => device.via == id);
+	satellites.forEach((satellite, i) => updateSatellite(satellite, mesh[i], at(satellite.id)));
+	const here = status.devices.filter(device => !above.has(device.via));
 	for (const [id, [state, colour, detail], chip] of [['wan', wanState(active), status.wan.carrier && status.wan.speed], ['usb', usbState(active), status.usb.present && status.usb.speed]]) {
 		ui[id].className = `node ${active == id ? 'on' : colour == 'badt' ? 'err' : ''}`;
 		text(ui[`${id}State`], state);
@@ -422,7 +487,7 @@ function updateTopology() {
 	text(ui.msg, notice(active));
 	groups.forEach((group, i) => updateGroup(group, list[i],
 		// A device on an unknown port still belongs to the wired side.
-		status.devices.filter(device => device.link == group.id || !i && !list.some(item => item.id == device.link))));
+		here.filter(device => device.link == group.id || !i && !list.some(item => item.id == device.link))));
 }
 
 /* ---- wires with a comet for each direction ---- */
@@ -479,6 +544,14 @@ function updateWires() {
 	const middle = (router.t + router.b) / 2, half = (router.b + boxes[0].t) / 2, spread = i => router.x + (i - (groups.length - 1) / 2) * 34;
 	// Stacked groups hang on a rail at their left.
 	const narrow = root.offsetWidth <= 760, above = (wan.b + router.t) / 2, rail = boxes[0].l - 10;
+	// Satellites are above. On a small screen they are stacked, with the rail at their right.
+	const tops = satellites.map(satellite => box(satellite.box)), under = tops.length ? Math.max(...tops.map(top => top.b)) : 0;
+	const joint = tops.length ? narrow ? (under + wan.t) / 2 : (under + router.t) / 2 : 0, fan = i => router.x + (i - (tops.length - 1) / 2) * 34;
+	// From the main router up, as downloads go.
+	const meshPaths = tops.map((top, i) => (narrow
+		? i == tops.length - 1 ? [[router.x, top.b], [router.x, router.t]]
+			: [[top.r, top.t + 26], [top.r + 9, top.t + 26], [top.r + 9, joint], [router.x, joint], [router.x, router.t]]
+		: Math.abs(top.x - fan(i)) < 3 ? [[top.x, top.b], [top.x, router.t]] : [[top.x, top.b], [top.x, joint], [fan(i), joint], [fan(i), router.t]]).reverse());
 	const paths = narrow ? [
 		[[wan.x, wan.b], [wan.x, above], [router.x - 24, above], [router.x - 24, router.t]],
 		[[usb.x, usb.b], [usb.x, above], [router.x + 24, above], [router.x + 24, router.t]],
@@ -487,6 +560,7 @@ function updateWires() {
 		[[wan.r, middle], [router.l, middle]], [[usb.l, middle], [router.r, middle]],
 		...boxes.map((g, i) => Math.abs(g.x - spread(i)) < 3 ? [[g.x, router.b], [g.x, g.t]] : [[spread(i), router.b], [spread(i), half], [g.x, half], [g.x, g.t]])
 	];
+	paths.push(...meshPaths);
 	const place = (chip, x, y) => {
 		chip.style.left = `${x}px`;
 		chip.style.top = `${y}px`;
@@ -494,13 +568,15 @@ function updateWires() {
 	place(ui.wanChip, narrow ? (wan.x + router.x - 24) / 2 : (wan.r + router.l) / 2, narrow ? above : middle);
 	place(ui.usbChip, narrow ? (usb.x + router.x + 24) / 2 : (usb.l + router.r) / 2, narrow ? above : middle);
 	groups.forEach((group, i) => place(group.chip, (boxes[i].x + spread(i)) / 2, half));
+	satellites.forEach((satellite, i) => narrow ? place(satellite.chip, tops[i].x, tops[i].b) : place(satellite.chip, (tops[i].x + fan(i)) / 2, joint));
 
-	const on = [active == 'wan', active == 'usb', ...groups.map(group => group.on && active != 'off')];
-	const rates = [status.rate, status.rate, ...groups.map(group => group.flow)];
+	const on = [active == 'wan', active == 'usb', ...groups.map(group => group.on && active != 'off'), ...satellites.map(satellite => satellite.line != 'err')];
+	const rates = [status.rate, status.rate, ...groups.map(group => group.flow), ...satellites.map(satellite => satellite.flow)];
 	paths.forEach((points, i) => {
-		const wire = wires[i] ??= newWire(i), d = route(points), dead = !i && ui.wan.classList.contains('err') || i == 1 && ui.usb.classList.contains('err');
+		const wire = wires[i] ??= newWire(i), d = route(points), dead = !i && ui.wan.classList.contains('err') || i == 1 && ui.usb.classList.contains('err') ||
+			satellites[i - 2 - groups.length]?.line == 'err';
 		wire.line.setAttribute('d', d);
-		wire.line.setAttribute('class', `wire ${on[i] ? 'on' : dead ? 'err' : 'idle'}`);
+		wire.line.setAttribute('class', `wire ${satellites[i - 2 - groups.length]?.line == 'weak' ? 'weak' : on[i] ? 'on' : dead ? 'err' : 'idle'}`);
 		for (const key in wire.flows) {
 			const flow = wire.flows[key], kb = on[i] && !failed ? (rates[i]?.[key] ?? 0) / 1024 : 0;
 			flow.speed = kb < 1 ? 0 : 34 + Math.min(150, Math.log2(1 + kb / 12) * 15);
