@@ -11,7 +11,7 @@ MAIN_KEY=$MAIN_HOME/id_ed25519
 MAIN_SERVICE=tr3600-mesh-pair
 
 # When adding failed, but the router is in the list and may have the settings.
-MAIN_KEPT='设置可能没有发送完，子路由已留在列表中，稍后会自动同步；若一直离线，请移除后按它的复位键'
+MAIN_KEPT='设置可能没有发送完，子路由已留在列表中，稍后会自动同步；若一直离线，请点“忘记”，再按它的复位键'
 
 MAIN_BUSY='正在添加或移除另一台路由器，请等它完成'
 
@@ -404,8 +404,8 @@ main_add() {
 		! main_pairing && main_lock && ! main_pairing || { main_fail "$MAIN_BUSY"; exit 1; }
 		main_tidy && main_unstaged || exit 1
 		rm -f "$MESH_RUN/adding"
-		main_note pairing '正在准备回程 Wi-Fi，5G 设备会短暂断开'
-		main_start "$1" ||
+		# The page takes what is noted after this for the outcome of this one.
+		main_note pairing '正在准备回程 Wi-Fi，5G 设备会短暂断开' && main_start "$1" ||
 			{ main_note failed '无法开始添加，请重试'; main_fail '无法开始添加，请重试'; exit 1; }
 	) 9> "$MESH_RUN/pair.lock"
 }

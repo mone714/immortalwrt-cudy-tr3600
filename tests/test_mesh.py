@@ -3127,6 +3127,7 @@ class Page(MainRouter):
     def setUp(self):
         super().setUp()
         self.answer({'service list': self.IDLE, 'service set': None})
+        self.tool('timeout', 'shift 3\nexec "$@"')
 
     def rpc(self, method, stdin='{}'):
         result = self.execute(self.root / 'usr/libexec/rpcd/tr3600.mesh', 'call', method, stdin=stdin if isinstance(stdin, str) else json.dumps(stdin))
@@ -3183,12 +3184,14 @@ class Page(MainRouter):
             with self.subTest(method=method):
                 self.write('calls', '')
                 self.answer({'service list': self.IDLE})
-                self.assertEqual(self.rpc(method, argument), {'ok': True, 'message': ''})
-                self.assertEqual(self.calls('tr3600-mesh'), [])
+                reply = self.rpc(method, argument)
+                # At most a look whether a router is being added.
+                self.assertIn(self.calls('tr3600-mesh'), ([], [['tr3600-mesh', 'progress']]))
                 self.answer({'service list': self.BUSY})
                 job = self.rpc('progress')['job']
                 target = next(iter(argument.values()), '')
                 self.assertEqual((job['method'], job['target'], job['state']), (method, target, 'running'))
+                self.assertEqual(reply, {'ok': True, 'message': '', 'job': job['id']})
                 self.assertEqual(self.jobs(), [['/usr/libexec/rpcd/tr3600.mesh', 'run', job['id'], method, target]])
                 # One at a time.
                 self.assertIs(self.rpc('scan')['ok'], False)
@@ -3225,6 +3228,56 @@ class Page(MainRouter):
         self.rpc('scan')
         self.assertEqual((self.rpc('progress')['job']['state'], self.rpc('progress')['job']['method']), ('failed', 'scan'))
 
+    def test_the_end_of_an_add_never_comes_with_an_older_pairing(self):
+        # The job ends, and notes the new pairing before that, while the page asks.
+        run = self.root / 'var/run/tr3600-mesh'
+        old, new = ('{"stage": "%s", "message": "%s"}' % pair for pair in (('failed', 'old'), ('pairing', 'new')))
+        self.command(f'''[ "$1" = progress ] || exit 0
+pair=$(cat "{run}/pair.json")
+[ ! -e "{self.root}/ends" ] || {{ echo '{new}' > "{run}/pair.json"; sed 's/running/done/' "{run}/job.json" > "{run}/job.new"; mv "{run}/job.new" "{run}/job.json"; rm "{self.root}/ends"; }}
+echo "$pair"''')
+        self.write('var/run/tr3600-mesh/pair.json', old)
+        self.rpc('add', {'bssid': self.NEW})
+        self.answer({'service list': self.BUSY})
+        self.write('ends', '')
+        seen = [(answer['job']['state'], answer['pair']['message']) for answer in (self.rpc('progress'), self.rpc('progress'))]
+        self.assertEqual(seen, [('running', 'old'), ('done', 'new')])
+
+    def test_an_add_that_ends_well_has_noted_its_pairing(self):
+        old = '{"stage": "failed", "message": "old"}'
+        note = lambda: json.loads((self.root / 'var/run/tr3600-mesh/pair.json').read_text(encoding='utf-8'))
+        self.write('etc/shadow', 'root:$5$salt$hash:1:0:99999:7:::\n')
+        for settings, answers, status, message in (
+                ({**self.ROUTER, 'network.lan.proto': 'dhcp'}, {}, 1, 'old'), (self.ROUTER, {'service list': {'tr3600-mesh-pair': {'instances': {'pair': {'running': True}}}}}, 1, 'old'),
+                (self.ROUTER, {'service list': self.IDLE, 'service set': 1}, 1, '无法开始添加，请重试'), (self.ROUTER, {'service set': None}, 0, '正在准备回程 Wi-Fi，5G 设备会短暂断开')):
+            with self.subTest(message=message, status=status):
+                self.replace(settings)
+                self.answer(answers)
+                self.write('var/run/tr3600-mesh/pair.json', old)
+                self.assertEqual((self.run_mesh('add', self.NEW).returncode, note()['message']), (status, message))
+
+    def test_nothing_disturbs_a_pairing(self):
+        for stage, free in (('pairing', False), ('provisioning', False), ('done', True)):
+            self.command(f'''echo '{{"stage": "{stage}", "message": "x"}}' ''')
+            for method in ('scan', 'reboot'):
+                reply = self.rpc(method, {'id': self.ID})
+                self.assertEqual((reply['ok'], '正在添加' in reply['message']), (free, not free))
+            self.assertEqual(self.rpc('progress')['pair']['stage'], stage)
+            self.assertEqual(self.rpc('status')['stage'], stage)
+        self.assertEqual(len(self.jobs()), 2)
+
+    def test_a_job_has_a_time_limit(self):
+        self.command('[ "$1" != progress ] || echo "{}"')
+        self.write('proc/uptime', '100.25 9.00\n')
+        self.rpc('remove', {'id': self.ID})
+        self.tool('timeout', 'echo "$(($3 + 100)).25 9.00" > "$MESH_ROOT/proc/uptime"\nexit 143')
+        self.run_job()
+        self.assertEqual(self.calls('timeout')[0][1:4], ['-k', '10', '300'])
+        job = self.rpc('progress')['job']
+        self.assertEqual(job['state'], 'failed')
+        self.assertIn('超过 5 分钟', job['message'])
+        self.assertIs(self.rpc('forget', {'id': self.ID})['ok'], True)
+
     def test_menu(self):
         menu = json.loads((FILES / 'usr/share/luci/menu.d/luci-app-tr3600-mesh.json').read_text(encoding='utf-8'))
         home = json.loads((ROOT / 'package/luci-app-tr3600-home/files/usr/share/luci/menu.d/luci-app-tr3600-home.json').read_text(encoding='utf-8'))
@@ -3243,7 +3296,7 @@ class Page(MainRouter):
             const text = node => Array.isArray(node) ? node.map(text).join('') : typeof node === 'object' ? text(node.children) : String(node);
             const all = (node, tag) => Array.isArray(node) ? node.flatMap(child => all(child, tag)) : typeof node === 'object' ? [...(node.tag === tag ? [node] : []), ...all(node.children, tag)] : [];
             const buttons = nodes => all(nodes, 'button').filter(node => node.attrs.disabled == null).map(text);"""
-        done = subprocess.run(['node', '-e', f'{stubs}{source}; console.log(JSON.stringify((() => {{ {code} }})()))'], capture_output=True, encoding='utf-8')
+        done = subprocess.run(['node', '-e', f'{stubs}{source}; (async () => {{ {code} }})().then(result => console.log(JSON.stringify(result)))'], capture_output=True, encoding='utf-8')
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -3268,7 +3321,7 @@ class Page(MainRouter):
         shown, buttons, links = self.shows(self.LEADER)
         for expected in ('子路由', '客厅 <b>', '在线', '无线（5G）', '-52 dBm', '1201 Mbps', '3 台', '卧室', '离线'):
             self.assertIn(expected, shown)
-        self.assertEqual((buttons, links), (['重启', '移除', '移除', '忘记', self.SEARCH], [f'http://{self.IP}/']))
+        self.assertEqual((buttons, links), (['重启', '移除', '忘记', self.SEARCH], [f'http://{self.IP}/']))
         # Nothing else can be started meanwhile.
         self.assertEqual(self.shows(self.LEADER, {'job': {'method': 'scan'}})[1], [])
 
@@ -3282,11 +3335,18 @@ class Page(MainRouter):
         message = self.MESSAGE.strip()
         shown, buttons, _ = self.shows({'role': 'standalone', 'eligible': False, 'message': message, 'dfs': self.DFS, 'satellites': []})
         self.assertIn(message, shown)
+        self.assertNotIn('点下面', shown)
         self.assertEqual(buttons, [])
+        # With the right to read only.
+        for status in (self.LEADER, {**self.LEADER, 'satellites': []}, {'role': 'satellite', 'satellites': []}, {**self.LEADER, 'dfs': {'downgraded': True, 'home': '52 EHT160', 'auto': False}}):
+            shown, buttons, _ = self.shows(status, {'readonly': True, 'routers': [{'bssid': self.NEW, 'model': 'tr3000', 'signal': -50}]})
+            self.assertEqual(buttons, [])
+            self.assertIn('只能查看', shown)
+            self.assertNotIn('点下面的“搜索', shown)
         # Neither depends on the other: the list stays, and a message may be there while all is fine.
         shown, buttons, _ = self.shows({**self.LEADER, 'eligible': False, 'message': message})
         self.assertIn(message, shown)
-        self.assertEqual(buttons, ['重启', '移除', '移除', '忘记'])
+        self.assertEqual(buttons, ['重启', '移除', '忘记'])
         shown, buttons, _ = self.shows({**self.LEADER, 'message': '长时间离线'})
         self.assertIn('长时间离线', shown)
         self.assertIn(self.SEARCH, buttons)
@@ -3295,7 +3355,7 @@ class Page(MainRouter):
 
     @unittest.skipUnless(shutil.which('node'), 'node not found')
     def test_view_after_a_radar(self):
-        for dfs, texts, button in (({'home': '52 EHT160', 'auto': False}, ['因雷达暂时降为 80 MHz', '不会自动恢复'], '恢复 160 MHz'),
+        for dfs, texts, button in (({'home': '52 EHT160', 'auto': False}, ['因雷达暂时降为 80 MHz', '30 分钟', '也可能会自动恢复'], '恢复 160 MHz'),
                                    ({'home': '52 EHT160', 'auto': True}, ['因雷达暂时降为 80 MHz', '自动切回'], None),
                                    # It was not wider than that before.
                                    ({'home': '100 HE80', 'auto': False}, ['因雷达暂时换了信道'], '恢复原来的信道 100')):
@@ -3363,11 +3423,117 @@ class Page(MainRouter):
         self.assertRegex(done[0], '已移除.*\n在 30 分钟后重启')
         self.assertEqual((done[1:3], later[0], later[2]), ([False, True], done[0], False))
         self.assertIn('移除失败：没有响应', self.views(job('remove', 'failed', '没有响应'), first=idle)[0][0])
+        self.assertRegex(self.views(job('scan', 'failed', '搜索失败，请稍后重试'), first=idle)[0][0], '^搜索失败，请稍后重试$')
         self.assertEqual(self.views(job('scan', 'done', routers=[1]), first=idle)[0][3], [1])
         # The answer to the call was lost: the next one tells whether it got there.
         for answer, expected in ((idle, '没有收到请求'), (job('scan', 'running'), '正在搜索')):
             shown = self.node(f"return text(renderProgress(advance({{ ...begin({{ seen: 'old' }}, 'scan'), unsure: true, lost: true }}, {json.dumps(answer)})))")
             self.assertIn(expected, shown)
+
+    def control(self, code, progress=None, status=None, readonly=False):
+        """Run code with the page itself. "router" has what each call answers, null for no answer; "wait" lets time pass."""
+        return self.node(f"""let time = 0, shown = '', active = [];
+            const router = {{ progress: {json.dumps(progress or self.QUIET)}, status: {json.dumps(status or self.LEADER)} }}, asked = [];
+            const answer = name => async argument => {{ asked.push(argument ? name + ' ' + argument : name); const reply = router[name]; if (reply == null) throw new Error('no answer'); return typeof reply === 'function' ? reply() : reply; }};
+            const calls = Object.fromEntries(['status', 'progress', 'scan', 'add', 'reboot', 'remove', 'forget', 'restore160', 'leave'].map(name => [name, answer(name)]));
+            const open = () => {{ const page = control(calls, () => time, {json.dumps(readonly)}, (status, view) => {{
+                const parts = renderState(status, view), top = renderProgress(view); shown = text(top) + '|' + text(parts); active = buttons(parts); }});
+                page.open(router.status, router.progress); return page; }};
+            const wait = async seconds => {{ for (let end = time + seconds * 1000; time < end;) {{ time += 2000; await page.tick(); }} }};
+            const job = (method, state, more) => ({{ ok: true, recent: true, pair: {{}}, job: {{ id: 'new', method, state, message: '', ...more }} }});
+            let page = open(); {code}""")
+
+    QUIET = {'ok': True, 'recent': False, 'pair': {}, 'job': {'id': 'old', 'method': 'remove', 'state': 'done', 'message': ''}}
+    PAIRING = {'ok': True, 'recent': True, 'pair': {'stage': 'pairing', 'message': '正在等待'}, 'job': {'id': 'new', 'method': 'add', 'state': 'done', 'message': ''}}
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_page_through_a_pairing(self):
+        item = json.dumps({'bssid': self.NEW})
+        steps = self.control(f"""const seen = [], note = () => seen.push([shown.split('|')[0], active.length]);
+            router.add = {{ ok: true, job: 'new' }}; router.progress = {json.dumps(self.PAIRING)};
+            await page.start('add', {item}); note();
+            router.progress = router.status = null; await wait(30); note();
+            router.progress = {json.dumps(self.PAIRING)}; router.status = {json.dumps(self.LEADER)}; await wait(2); note();
+            page = open(); note();
+            router.progress = {{ ...router.progress, pair: {{ stage: 'done', message: '已添加 x' }} }}; asked.length = 0; await wait(2); note();
+            return [seen, asked];""")
+        going, lost, back, again, done = steps[0]
+        for shown, count in (going, lost, back, again):
+            self.assertIn('正在等待', shown)
+            self.assertEqual(count, 0)
+        self.assertEqual(['自动重连' in shown for shown, _ in steps[0]], [False, True, False, False, False])
+        self.assertIn('已添加 x', done[0])
+        self.assertGreater(done[1], 0)
+        # The list has the new one at once.
+        self.assertEqual(steps[1], ['progress', 'status'])
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_page_with_a_job_that_ends_between_two_looks(self):
+        shown = self.control("""const seen = []; router.scan = { ok: true, job: 'new' };
+            router.progress = job('scan', 'done', { routers: [{ bssid: 'x', model: 'tr3000', signal: -50 }] });
+            await page.start('scan'); seen.push([shown, active.length]);
+            // The page is left while a job runs; the next one shows it and its end.
+            router.remove = { ok: true, job: 'other' }; router.progress = job('remove', 'running', { id: 'other' }); await page.start('remove', { id: 'x' });
+            page = open(); seen.push([shown, active.length]);
+            router.progress = job('remove', 'done', { id: 'other' }); await wait(2); seen.push([shown, active.length]);
+            await wait(20); seen.push([shown, active.length]); return seen;""")
+        self.assertIn('Cudy TR3000', shown[0][0])
+        self.assertIn('正在移除', shown[1][0])
+        self.assertIn('已移除', shown[2][0])
+        self.assertEqual((shown[1][1], shown[3]), (0, shown[2]))
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_page_when_the_answer_to_a_call_is_lost(self):
+        old = json.dumps(self.QUIET)
+        for known, expected in ((True, '路由器没有收到请求'), (False, '没有收到路由器的回应')):
+            shown = self.control(f"""const seen = []; if (!{json.dumps(known)}) {{ router.progress = null; page = open(); }}
+                router.progress = null; await page.start('scan'); await wait(10); seen.push(shown);
+                router.progress = {old}; await wait(2); seen.push(shown); return seen;""")
+            self.assertIn('正在搜索', shown[0])
+            self.assertIn(expected, shown[1])
+            self.assertNotIn('已移除', shown[1])
+        # It did arrive, though the page had never seen what was there before.
+        self.assertIn('正在搜索', self.control("""router.progress = null; page = open(); await page.start('scan'); router.progress = job('scan', 'running'); await wait(2); return shown;"""))
+        self.assertIn('已移除', self.control("""router.progress = null; page = open(); router.remove = { ok: true, job: 'new' }; router.progress = job('remove', 'done'); await page.start('remove', { id: 'x' }); return shown;"""))
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_page_that_takes_the_satellite_out(self):
+        satellite = {'role': 'satellite', 'eligible': False, 'message': '', 'main_name': 'x', 'backhaul': 'wired', 'clients': 5, 'satellites': []}
+        run = lambda code: self.control(f"""const seen = [], note = () => seen.push(shown); router.leave = {{ ok: true, job: 'new' }}; router.progress = job('leave', 'running');
+            await page.start('leave'); note(); {code} note(); return [...seen, asked.length];""", status=satellite)
+        # One lost answer is no proof, and a failure after it is shown.
+        start, lost, failed, _ = run("router.progress = router.status = null; await wait(2); note(); router.progress = job('leave', 'failed', { message: '没有成功' }); router.status = " + json.dumps(satellite) + "; await wait(2);")
+        for shown in (start, lost):
+            self.assertIn('正在恢复出厂设置', shown)
+            self.assertNotIn('5 台', shown)
+        self.assertIn('退出失败：没有成功', failed)
+        self.assertIn('退出组网', failed)
+        # It started again as it was, or did not start again at all, or never ends.
+        self.assertIn('仍是子路由', run(f"router.progress = router.status = null; await wait(60); router.progress = {{ ok: true, pair: {{}}, job: {{}} }}; router.status = {json.dumps(satellite)}; await wait(2);")[1])
+        early, late, _ = run("router.progress = job('leave', 'done'); await wait(30); note(); await wait(40);")[1:]
+        self.assertIn('正在恢复出厂设置', early)
+        self.assertIn('仍是子路由', late)
+        self.assertIn('没有完成', run("await wait(370);")[1])
+        # Silence to the end: done, and nobody is asked any more.
+        waiting, over, before, _, after = run("router.progress = router.status = null; await wait(300); note(); await wait(70); note(); seen.push(asked.length); await wait(60);")[1:]
+        self.assertIn('正在恢复出厂设置', waiting)
+        self.assertIn('应该已经完成', over)
+        self.assertNotIn('5 台', over)
+        self.assertEqual(before, after)
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_page_only_starts_what_it_may(self):
+        self.assertEqual(self.control("await page.start('scan'); return asked;", readonly=True), [])
+        refused = self.control("router.scan = { ok: false, message: '请等它完成' }; await page.start('scan'); return [shown, active.length, asked];")
+        self.assertIn('请等它完成', refused[0])
+        self.assertGreater(refused[1], 0)
+        # Two clicks, and an answer from before the click.
+        self.assertEqual(self.control("""let release; router.progress = () => new Promise(done => { release = done; });
+            const looking = page.tick(), rest = [1, 2, 3, 4].map(() => page.tick());
+            router.scan = { ok: true, job: 'new' }; const first = page.start('scan'), second = page.start('scan');
+            const old = release; router.progress = job('scan', 'running'); await first; await second;
+            old(job('scan', 'done', { id: 'older', routers: [] })); await Promise.all([looking, ...rest]);
+            return [asked.filter(name => name === 'scan').length, shown.startsWith('正在搜索')];"""), [1, True])
 
     @unittest.skipUnless(shutil.which('node'), 'node not found')
     def test_view_asks_before_it_does_harm(self):
@@ -3375,7 +3541,7 @@ class Page(MainRouter):
         asked = self.node(f"return Object.fromEntries(['scan', 'add', 'reboot', 'remove', 'forget', 'restore160', 'leave'].map(name => [name, question(name, {json.dumps(item)}, {{ satellites: [1] }})]))")
         self.assertIsNone(asked.pop('scan'))
         for method, words in {'add': ('2–5 分钟', 'WPS', '断开几秒'), 'reboot': ('断网',), 'remove': ('恢复出厂', '最后一台'), 'forget': ('仍然连着', '移除', '最后一台'),
-                              'restore160': ('60 秒', '不能保证'), 'leave': ('恢复出厂', '清除')}.items():
+                              'restore160': ('60 秒', '30 分钟', '不能保证'), 'leave': ('恢复出厂', '清除')}.items():
             for word in words:
                 self.assertIn(word, ''.join(filter(None, asked[method][3])), method)
 

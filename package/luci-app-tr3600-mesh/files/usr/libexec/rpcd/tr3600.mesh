@@ -8,11 +8,16 @@
 . /usr/lib/tr3600-mesh/fresh.sh
 MESH=/usr/libexec/tr3600-mesh
 JOB=tr3600-mesh-job
+# More than all the timeouts of ubus and SSH in the slowest command together. A job that
+# hangs must not block the page until a restart.
+JOB_LIMIT=300
 
+# reply <0|1> <message> [id of the job]
 reply() {
 	json_init
 	json_add_boolean ok "$1"
 	json_add_string message "$2"
+	[ -z "$3" ] || json_add_string job "$3"
 	json_dump
 }
 
@@ -61,7 +66,7 @@ job_start() {
 		json_close_object
 		ubus call service set "$(json_dump)" >/dev/null ||
 			{ job_note failed '无法开始操作，请重试'; reply 0 '无法开始操作，请重试'; exit; }
-		reply 1 ''
+		reply 1 '' "$id"
 	) 9> "$MESH_RUN/job.lock"
 }
 
@@ -75,12 +80,15 @@ job_message() {
 
 # job_run <id> <method> [target]: the job itself. A command may have something to say even if it succeeds.
 job_run() {
-	local id=$1 method=$2 target=$3 state=done message routers=
+	local id=$1 method=$2 target=$3 state=done message routers= started
 	mesh_run_dir || return 1
-	"$MESH" "$method" ${target:+"$target"} </dev/null > "$MESH_RUN/job.out" 2> "$MESH_RUN/job.err" || state=failed
+	started=$(fresh_uptime)
+	timeout -k 10 $JOB_LIMIT "$MESH" "$method" ${target:+"$target"} </dev/null > "$MESH_RUN/job.out" 2> "$MESH_RUN/job.err" || state=failed
 	cat "$MESH_RUN/job.err" >&2
 	message=$(job_message "$MESH_RUN/job.err")
-	if [ "$state" = failed ]; then
+	if [ "$state" = failed ] && [ $(($(fresh_uptime) - started)) -ge $JOB_LIMIT ]; then
+		message='操作超过 5 分钟没有完成，已停止。它可能已经完成了一部分，请先看看当前状态，再决定是否重试'
+	elif [ "$state" = failed ]; then
 		message=${message:-操作没有成功，原因见系统日志}
 	elif [ "$method" = scan ]; then
 		routers=$(cat "$MESH_RUN/job.out")
@@ -112,12 +120,19 @@ status() {
 # "recent": the pairing has changed within ten minutes, so its end may be news to a page that was opened again.
 progress() {
 	local pair job recent=false
-	pair=$("$MESH" progress 2>/dev/null) && [ -n "$pair" ] || { reply 0 '无法读取进度'; return; }
-	[ -z "$(find "$MESH_RUN/pair.json" -mmin -10 2>/dev/null)" ] || recent=true
+	# The job first: once "add" is done, the pairing that is read after it is the new one.
 	job_check
 	job=$(cat "$MESH_RUN/job.json" 2>/dev/null)
 	[ -n "$job" ] || job='{}'
+	pair=$("$MESH" progress 2>/dev/null) && [ -n "$pair" ] || { reply 0 '无法读取进度'; return; }
+	[ -z "$(find "$MESH_RUN/pair.json" -mmin -10 2>/dev/null)" ] || recent=true
 	printf '{"ok":true,"recent":%s,"pair":%s,"job":%s}\n' "$recent" "$pair" "$job"
+}
+
+# Is a router being added? Other work on 5 GHz would disturb it; the other commands look for themselves.
+adding() {
+	case "$("$MESH" progress 2>/dev/null | jsonfilter -q -e '@.stage')" in pairing|provisioning) ;; *) return 1 ;; esac
+	reply 0 '正在添加子路由，请等它完成'
 }
 
 # argument <name>: from the call on stdin.
@@ -138,7 +153,7 @@ manage() {
 	id=$(argument id)
 	case "$id" in
 		*[!0-9a-f]*) ;;
-		????????????) job_start "$1" "$id"; return ;;
+		????????????) [ "$1" = reboot ] && adding || job_start "$1" "$id"; return ;;
 	esac
 	reply 0 '子路由编号无效，请刷新页面'
 }
@@ -150,7 +165,8 @@ case "$1" in
 		progress) progress ;;
 		add) add ;;
 		reboot|remove|forget) manage "$2" ;;
-		scan|restore160|leave) job_start "$2" ;;
+		scan) adding || job_start scan ;;
+		restore160|leave) job_start "$2" ;;
 		*) reply 0 '不支持的操作' ;;
 	esac ;;
 	run) shift; job_run "$@" ;;

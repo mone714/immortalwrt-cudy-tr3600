@@ -49,7 +49,7 @@ const JOBS = {
 	remove: { busy: '正在移除子路由，最长约 1 分钟…', failed: '移除失败', done: '已移除。这台路由器正在恢复出厂设置并重启，几分钟后可以重新搜索到它。' },
 	forget: { busy: '正在从列表中删除…', failed: '操作失败', done: '已从列表中删除。' },
 	restore160: { busy: '正在重新启动 5G…', failed: '无法恢复', done: '5G 正在按原来的设置重新启动，约 60 秒后可用。如果又检测到雷达，会再次更换信道。' },
-	leave: { busy: '正在恢复出厂设置…', failed: '退出失败', done: '本机正在恢复出厂设置并重启，这个页面将无法继续访问。主路由的列表里可能还留着它，请在那里点“忘记”。' }
+	leave: { busy: '本机正在恢复出厂设置并重启，需要几分钟，请不要断电。期间会连不上本机，这是正常的。', failed: '退出失败', done: '已经连不上本机，恢复出厂应该已经完成，这个页面不能再使用。主路由的列表里可能还留着它，请在那里点“忘记”。如果几分钟后本机的 Wi-Fi 仍是原来的名称，说明没有成功，请重新登录本机查看。' }
 };
 
 // A string that is not in a list would be taken as HTML by E(), and names come from other routers.
@@ -76,7 +76,10 @@ const rateText = item => [['↓', item.rx_rate], ['↑', item.tx_rate]].filter((
 
 const isPairing = pair => !!pair && (pair.stage === 'pairing' || pair.stage === 'provisioning');
 
-const isBusy = view => !!(view.over || view.pending || view.job || isPairing(view.pair));
+const isBusy = view => !!(view.over || view.leaving || view.pending || view.job || isPairing(view.pair));
+
+// Somebody who may only read the page cannot start anything.
+const isLocked = view => !!view.readonly || isBusy(view);
 
 const button = (text, style, click, disabled) =>
 	el('button', { type: 'button', 'class': `cbi-button cbi-button-${style}`, click, disabled: disabled ? '' : null }, text);
@@ -92,7 +95,7 @@ const table = (headings, rows) => el('table', { 'class': 'table' },
 	rows.map(([id, cells]) => el('tr', { 'class': 'tr', 'data-id': id }, cells.map((cell, index) => el('td', { 'class': 'td', 'data-title': headings[index] }, cell)))));
 
 function renderSatellite(item, view) {
-	const act = name => () => view.act(name, item), busy = isBusy(view), wireless = item.online && item.backhaul === 'wireless';
+	const act = name => () => view.act(name, item), off = isLocked(view), wireless = item.online && item.backhaul === 'wireless';
 	return [item.id, [
 		[el('strong', {}, item.name || item.id), el('span', { 'class': 'mesh-muted mesh-small' }, model(item.model))],
 		item.online ? el('span', { 'class': 'mesh-on' }, '在线') :
@@ -103,9 +106,8 @@ function renderSatellite(item, view) {
 		item.online && isNumber(item.clients) ? `${item.clients} 台` : '—',
 		el('div', { 'class': 'mesh-actions' },
 			item.online && isIPv4(item.ip) && routerLink(item.ip, '管理页', 'cbi-button cbi-button-action'),
-			item.online && button('重启', 'neutral', act('reboot'), busy),
-			button('移除', 'negative', act('remove'), busy),
-			!item.online && button('忘记', 'neutral', act('forget'), busy))
+			item.online && button('重启', 'neutral', act('reboot'), off),
+			item.online ? button('移除', 'negative', act('remove'), off) : button('忘记', 'neutral', act('forget'), off))
 	]];
 }
 
@@ -114,8 +116,9 @@ function renderDfs(dfs, view) {
 	const [channel, htmode] = (dfs.home || '').split(' '), wide = /160/.test(htmode || '');
 	const what = wide ? '5G 因雷达暂时降为 80 MHz' : '5G 因雷达暂时换了信道';
 	if (dfs.auto) return notice('dfs', 'warning', `${what}。原来的信道已经可以使用，稍后会自动切回。`);
-	return notice('dfs', 'warning', el('p', {}, `${what}，网络可以正常使用。它不会自动恢复；恢复时 5G 会停约 60 秒，请在方便的时候操作。`),
-		button(wide ? '恢复 160 MHz' : `恢复原来的信道${/^\d+$/.test(channel) ? ` ${channel}` : ''}`, 'action', () => view.act('restore160', dfs), isBusy(view)));
+	return notice('dfs', 'warning', el('p', {}, `${what}${wide ? '，速度会慢一些' : ''}，网络可以正常使用。附近有雷达时，路由器必须让出信道，大约 30 分钟内不能再用。`),
+		el('p', {}, '之后可以点下面的按钮恢复，恢复时 5G 会停约 60 秒。如果您在无线设置里开启过后台雷达检测，也可能会自动恢复。'),
+		button(wide ? '恢复 160 MHz' : `恢复原来的信道${/^\d+$/.test(channel) ? ` ${channel}` : ''}`, 'action', () => view.act('restore160', dfs), isLocked(view)));
 }
 
 const HINTS = ['那台路由器装的是带 Mesh 功能的本固件', '它已恢复出厂设置，之后没有登录过它的管理页，也没有设置过密码', '它已通电，并且开机超过 2 分钟', '它就在附近；添加时可以先放在同一个房间，完成后再移走'];
@@ -123,9 +126,9 @@ const HINTS = ['那台路由器装的是带 Mesh 功能的本固件', '它已恢
 const hints = lead => [el('p', {}, lead), el('ul', { 'class': 'mesh-hints' }, HINTS.map(hint => el('li', {}, hint)))];
 
 function renderSearch(status, view) {
-	const off = !status.eligible || isBusy(view), routers = view.routers;
+	const off = !status.eligible || isLocked(view), routers = view.routers;
 	return section('search', '搜索附近的路由器',
-		el('p', {}, '在这里找到另一台路由器并把它加为子路由，不需要登录那台路由器。搜索时 5G 可能会短暂卡顿。'),
+		el('p', {}, status.eligible ? '在这里找到另一台路由器并把它加为子路由，不需要登录那台路由器。搜索时 5G 可能会短暂卡顿。' : '现在不能搜索，原因见上方的提示。'),
 		el('p', {}, button('搜索附近的路由器', 'apply', () => view.act('scan'), off)),
 		routers && (routers.length ? table(['机型', 'MAC 末 4 位', '信号', '操作'], routers.map(router => [router.bssid, [
 			model(router.model), String(router.bssid).slice(-5).toUpperCase(), signalText(router.signal),
@@ -134,12 +137,12 @@ function renderSearch(status, view) {
 }
 
 function renderMain(status, view) {
-	const satellites = status.satellites || [];
+	const satellites = status.satellites || [], none = '还没有子路由。';
 	return [
 		renderDfs(status.dfs, view),
 		section('satellites', '子路由', satellites.length ? table(['名称', '状态', '回程', '信号 / 速率', '连接设备', '操作'], satellites.map(item => renderSatellite(item, view))) :
 			// The same hints are below after a search without a result.
-			view.routers && !view.routers.length ? el('p', {}, '还没有子路由。') : hints('还没有子路由。准备好另一台路由器后，点下面的“搜索附近的路由器”：')),
+			!status.eligible || view.readonly || (view.routers && !view.routers.length) ? el('p', {}, none) : hints(none + '准备好另一台路由器后，点下面的“搜索附近的路由器”：')),
 		renderSearch(status, view)
 	];
 }
@@ -155,12 +158,14 @@ function renderManaged(status, view) {
 		row('连接设备', isNumber(status.clients) ? `${status.clients} 台` : '—')
 	), section('leave', '退出组网',
 		el('p', {}, '建议在主路由的 Mesh 组网页移除本机。只有主路由已经不用时，才需要在这里退出。'),
-		el('p', {}, button('退出组网（恢复出厂）', 'negative', () => view.act('leave'), isBusy(view))))];
+		el('p', {}, button('退出组网（恢复出厂）', 'negative', () => view.act('leave'), isLocked(view))))];
 }
 
 // The page for an answer of "status", as a list of its parts.
 function renderState(status, view = {}) {
 	view = { act: () => {}, ...view };
+	// What it was before the reset is of no use any more.
+	if (view.leaving || view.over) return [];
 	if (!status || status.ok === false)
 		return [notice('message', 'error', (status && status.message) || '暂时无法读取 Mesh 状态，正在自动重试。')];
 	const message = status.message ? notice('message', 'warning', status.message) : null;
@@ -168,14 +173,14 @@ function renderState(status, view = {}) {
 		status.role === 'joining' ? [notice('role', 'info', '本机正在加入另一台路由器的 Mesh，请不要断电。如果没有成功，它会自动恢复出厂设置。')] :
 		status.role === 'fresh' ? [notice('role', 'info', '本机刚开始使用，正在准备，几秒后即可搜索子路由。'), ...renderMain(status, view)] :
 		renderMain(status, view);
-	return [message, ...parts].filter(Boolean);
+	return [message, view.readonly && notice('readonly', 'info', '当前账号只能查看，不能进行操作。'), ...parts].filter(Boolean);
 }
 
 const STEPS = ['连接子路由', '发送设置', '完成'];
 
 // What is going on now, and what came of the last action.
 function renderProgress(view) {
-	const pair = view.pair, name = view.pending || (view.job && view.job.method), parts = [];
+	const pair = view.pair, name = view.leaving ? 'leave' : view.pending || (view.job && view.job.method), parts = [];
 	if (pair) {
 		const active = isPairing(pair), step = pair.stage === 'pairing' ? 0 : pair.stage === 'provisioning' ? 1 : 3;
 		parts.push(el('div', { 'class': 'cbi-section', 'data-part': 'pair', role: 'status' },
@@ -201,18 +206,24 @@ function firstView(progress) {
 	return { seen: job.state === 'running' ? null : job.id, watched: !!progress.recent && pair.stage === 'failed' };
 }
 
+// Some messages say themselves what failed.
+const failure = (what, message) => message.startsWith(what) ? message : `${what}：${message}`;
+
 // The view after an answer of "progress". The job or the pairing may be from another page, or
 // the answer to our own call may have been lost: each job that is new here is ours to show.
-function advance(view, progress) {
+function advance(view, progress, now) {
 	const { job = {}, pair = {} } = progress, next = { ...view, lost: false, pending: null, unsure: false, refresh: false, job: null };
-	if (job.state === 'running') {
+	const news = job.id && job.id !== view.seen;
+	if (job.method === 'leave' && (job.state === 'running' || (job.state === 'done' && news))) {
+		next.leaving = { since: now };
+	} else if (job.state === 'running') {
 		next.job = job;
-	} else if (job.id && job.id !== view.seen) {
+	} else if (news) {
 		const text = JOBS[job.method] || { failed: '操作失败', done: '操作完成。' };
 		next.seen = job.id;
 		next.refresh = true;
 		if (job.state === 'failed')
-			next.note = { kind: 'error', text: `${text.failed}：${job.message}` };
+			next.note = { kind: 'error', text: failure(text.failed, job.message) };
 		else if (job.method === 'scan')
 			next.routers = job.routers || [];
 		else if (job.method === 'add')
@@ -220,7 +231,7 @@ function advance(view, progress) {
 		else
 			next.note = { kind: 'success', text: [text.done, job.message].filter(Boolean).join('\n') };
 	} else if (view.unsure) {
-		next.note = { kind: 'error', text: '路由器没有收到请求，请重试。' };
+		next.note = { kind: 'error', text: view.blind ? '没有收到路由器的回应。请先看看当前状态，再决定是否重试。' : '路由器没有收到请求，请重试。' };
 	}
 	if (isPairing(pair)) {
 		Object.assign(next, { pair, watched: true, routers: null });
@@ -231,8 +242,28 @@ function advance(view, progress) {
 	return next;
 }
 
+// How long a reset may take: longer than the time limit of the job, and after its end until this router is off.
+const RESET = 360000, SHUTDOWN = 60000;
+
+// The view while this router resets itself. "progress" and "status" are null if it did not answer.
+// That alone proves nothing, as an answer may get lost, but nobody can ask any more once it is done.
+function advanceLeaving(view, progress, status, now) {
+	const failed = message => ({ ...view, leaving: null, seen: job.id || view.seen, refresh: true, note: { kind: 'error', text: failure(JOBS.leave.failed, message) } });
+	const job = (progress && progress.ok && progress.job) || {}, mine = job.method === 'leave';
+	const leaving = { ...view.leaving, silent: !progress };
+	if (progress && progress.ok) {
+		if (mine && job.state === 'failed') return failed(job.message);
+		if (mine && job.state === 'done') leaving.done = leaving.done || now;
+		// The note of the job is gone, so it has started again.
+		if (status && status.role === 'satellite' && !mine) return failed('本机已重新启动，但仍是子路由，请重试。');
+		if (leaving.done && now - leaving.done >= SHUTDOWN) return failed('本机没有重新启动，仍是子路由，请重试。');
+	}
+	if (now - leaving.since < RESET) return { ...view, leaving };
+	return leaving.silent ? { ...view, leaving: null, over: true, note: { kind: 'info', text: JOBS.leave.done } } : failed('等了很久仍没有完成，请重试。');
+}
+
 // The view when somebody has started something.
-const begin = (view, method) => ({ ...view, pending: method, unsure: false, note: null, pair: null, watched: false, routers: method === 'scan' ? null : view.routers });
+const begin = (view, method) => ({ ...view, pending: method, unsure: false, blind: false, accepted: null, note: null, pair: null, watched: false, routers: method === 'scan' ? null : view.routers });
 
 // What to confirm before something starts: [title, button, dangerous, lines].
 function question(method, item, status) {
@@ -260,6 +291,7 @@ function question(method, item, status) {
 	case 'restore160':
 		return ['恢复 5G 设置', '现在恢复', false, [
 			'本机的 5G 会停约 60 秒来检测雷达，5G 设备和无线连接的子路由会断开，之后自动重连。',
+			'刚发现雷达后的大约 30 分钟内还不能恢复，那时会提示稍后再试，5G 不受影响。',
 			'如果检测时又发现雷达，5G 会再次更换信道，不能保证一定恢复成功。']];
 	case 'leave':
 		return ['退出组网', '恢复出厂并退出', true, [
@@ -267,6 +299,86 @@ function question(method, item, status) {
 			'之后它不再提供现在的 Wi-Fi。要再次使用，请在主路由上重新添加。']];
 	}
 	return null;
+}
+
+// What the page does over time: it draws each new view. Everything it needs comes from outside.
+function control(calls, clock, readonly, draw) {
+	let status = null, shown = { readonly }, known = false, calling = false, started = 0, ticks = 0;
+	const redraw = () => draw(status, shown);
+
+	const learn = progress => {
+		if (!known) {
+			const first = firstView(progress), job = progress.job || {};
+			// Without an earlier look, only the answer to our call tells its job from an old one.
+			shown = !shown.pending ? { ...shown, ...first } :
+				{ ...shown, blind: shown.unsure, seen: job.id === shown.accepted ? null : first.seen };
+		}
+		known = true;
+		shown = advance(shown, progress, clock());
+	};
+
+	const lookLeaving = async late => {
+		const [progress, fresh] = await Promise.all([calls.progress().catch(() => null), calls.status().catch(() => null)]);
+		if (late()) return;
+		shown = advanceLeaving(shown, progress, fresh, clock());
+		if (!shown.leaving && fresh) status = fresh;
+		redraw();
+	};
+
+	const look = async all => {
+		// An answer from before the last action says nothing any more.
+		const now = started, late = () => now !== started;
+		if (shown.leaving) return lookLeaving(late);
+		try {
+			const progress = await calls.progress();
+			if (late()) return;
+			if (!progress.ok) throw new Error(progress.message);
+			learn(progress);
+			if ((all || shown.refresh) && !shown.leaving) {
+				const fresh = await calls.status();
+				if (late()) return;
+				status = fresh;
+			}
+		} catch (error) {
+			if (late()) return;
+			shown = { ...shown, lost: true };
+		}
+		redraw();
+	};
+
+	return {
+		open(firstStatus, firstProgress) {
+			status = firstStatus;
+			if (firstProgress && firstProgress.ok) learn(firstProgress);
+			redraw();
+		},
+
+		// Every 2 seconds while something is going on, else every 10.
+		tick() {
+			const all = ++ticks % 5 === 0;
+			return !calling && !shown.over && (all || shown.lost || isBusy(shown)) ? look(all) : Promise.resolve();
+		},
+
+		async start(method, item) {
+			if (calling || isLocked(shown)) return;
+			calling = true;
+			started++;
+			shown = begin(shown, method);
+			redraw();
+			try {
+				const reply = method === 'add' ? await calls.add(item.bssid) : ['reboot', 'remove', 'forget'].includes(method) ? await calls[method](item.id) : await calls[method]();
+				if (!reply.ok) shown = { ...shown, pending: null, note: { kind: 'error', text: reply.message } };
+				else if (method === 'leave') shown = { ...shown, pending: null, leaving: { since: clock() } };
+				else shown = { ...shown, accepted: reply.job };
+			} catch (error) {
+				// It may have arrived all the same, which the next answer tells.
+				shown = { ...shown, unsure: true, lost: true };
+			}
+			calling = false;
+			redraw();
+			if (isBusy(shown) && !shown.unsure) await look(false);
+		}
+	};
 }
 
 /* ---- the page itself */
@@ -295,79 +407,15 @@ function replaceParts(box, parts) {
 return view.extend({
 	load: () => Promise.all([calls.status().catch(() => null), calls.progress().catch(() => null)]),
 
-	render: function([firstStatus, firstProgress]) {
+	render: function([status, progress]) {
 		const top = el('div', { 'class': 'mesh-parts' }), body = el('div', { 'class': 'mesh-parts' });
-		let status = firstStatus, shown = {}, known = false, calling = false, started = 0, ticks = 0;
-
-		const draw = () => {
-			replaceParts(top, renderProgress(shown));
-			replaceParts(body, renderState(status, { ...shown, act }));
-		};
-		const act = (method, item) => confirmed(method, item, status, () => start(method, item));
-
-		// After the reset this router is gone, or has another address.
-		const finish = () => {
-			poll.remove(tick);
-			shown = { ...shown, over: true, pending: null, job: null, lost: false, note: { kind: 'success', text: JOBS.leave.done } };
-			draw();
-		};
-
-		const learn = progress => {
-			if (!known && !shown.pending) shown = { ...shown, ...firstView(progress) };
-			known = true;
-			shown = advance(shown, progress);
-		};
-
-		const look = async all => {
-			// An answer from before the last action, or after the end, says nothing any more.
-			const now = started, late = () => now !== started || shown.over;
-			const leaving = (shown.pending === 'leave' && !shown.unsure) || (shown.job && shown.job.method === 'leave');
-			try {
-				const progress = await calls.progress();
-				if (late()) return;
-				if (!progress.ok) throw new Error(progress.message);
-				learn(progress);
-				if (leaving && !shown.job && shown.note && shown.note.kind === 'success') return finish();
-				if (all || shown.refresh) {
-					const fresh = await calls.status();
-					if (late()) return;
-					status = fresh;
-				}
-			} catch (error) {
-				if (late()) return;
-				if (leaving) return finish();
-				shown = { ...shown, lost: true };
-			}
-			draw();
-		};
-
-		// Every 2 seconds while something is going on, else every 10.
-		const tick = () => {
-			const all = ++ticks % 5 === 0;
-			return !calling && (all || shown.lost || isBusy(shown)) ? look(all) : Promise.resolve();
-		};
-
-		const start = async (method, item) => {
-			if (calling || isBusy(shown)) return;
-			calling = true;
-			started++;
-			shown = begin(shown, method);
-			draw();
-			try {
-				const reply = method === 'add' ? await calls.add(item.bssid) : ['reboot', 'remove', 'forget'].includes(method) ? await calls[method](item.id) : await calls[method]();
-				if (!reply.ok) shown = { ...shown, pending: null, note: { kind: 'error', text: reply.message } };
-			} catch (error) {
-				// It may have arrived all the same, which the next answer tells.
-				shown = { ...shown, unsure: true, lost: true };
-			}
-			calling = false;
-			draw();
-			if (shown.pending && !shown.unsure) await look(false);
-		};
-
-		if (firstProgress && firstProgress.ok) learn(firstProgress);
-		draw();
-		poll.add(tick, 2);
+		const page = control(calls, Date.now, !L.hasViewPermission(), (status, view) => {
+			const act = (method, item) => confirmed(method, item, status, () => page.start(method, item));
+			replaceParts(top, renderProgress(view));
+			replaceParts(body, renderState(status, { ...view, act }));
+		});
+		page.open(status, progress);
+		poll.add(page.tick, 2);
 		return el('div', { 'class': 'tr3600-mesh' }, el('style', {}, STYLE), el('h2', {}, 'Mesh 组网'), top, body);
 	},
 
