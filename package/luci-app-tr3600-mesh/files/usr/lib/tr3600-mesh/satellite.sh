@@ -175,8 +175,9 @@ satellite_contact() { [ -z "$SSH_CLIENT" ] || fresh_note contact "$(fresh_uptime
 
 # Once a minute: has the main router got another address in the LAN? The bridge stays up
 # when the backhaul comes back, so the old lease would be kept for hours. The sign is a
-# connected backhaul with nobody at the old address for three minutes. While the main
-# router is off there is no connection, and this one keeps its address.
+# connected backhaul on which the main router has not asked for 180 seconds and then nobody
+# is at the old address for three minutes. While the main router is off there is no
+# connection, and this one keeps its address.
 # Uses the variable silent of satellite_loop.
 satellite_address() {
 	local contact server ifname

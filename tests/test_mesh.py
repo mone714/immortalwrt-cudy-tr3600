@@ -1939,6 +1939,7 @@ class Main(MainRouter):
         for secret in (key, 'password', '$5$salt$hash'):
             self.assertNotIn(secret, started)
         self.assertRegex(after[f'tr3600_mesh.{self.ID}.added'], '^[0-9]+$')
+        self.assertTrue((self.root / f'var/run/tr3600-mesh/{self.ID}.added').exists())
         # The init script starts the daemon for it.
         self.assertEqual(json.loads(self.calls('ubus', 'call', 'service', 'event')[0][4])['data'], {'package': 'tr3600_mesh'})
         # The second one changes nothing but its own section.
@@ -2455,6 +2456,17 @@ class Manage(MainRouter):
         self.assertRegex(self.status()['message'], f'^{self.NAME}、cudy-tr3600-0abd 长时间离线')
         self.assertTrue(self.status()['eligible'])
 
+    def test_a_new_satellite_is_not_missing_yet(self):
+        # The router has been up for long, and its clock may jump by years.
+        self.write('proc/uptime', '90000.25 9.00\n')
+        self.assertIn('长时间离线', self.status()['message'])
+        self.assertEqual(self.main('main_note_added "$1"', self.ID).returncode, 0)
+        for seconds, missing in ((0, False), (890, False), (20, True)):
+            self.after(seconds)
+            self.assertEqual('长时间离线' in self.status()['message'], missing)
+        self.main('main_forget_notes "$1"', self.ID)
+        self.assertEqual(list((self.root / 'var/run/tr3600-mesh').glob(f'{self.ID}.*')), [])
+
     def test_reports_are_not_trusted(self):
         self.satellite(hostname='a","online":true,"x":"', signal='-48"', rx_rate='1e9', tx_rate='007', clients={'a': 1}, model='<b>')
         self.round()
@@ -2594,6 +2606,361 @@ class Manage(MainRouter):
         result = self.run_mesh('reboot', self.ID)
         self.assertEqual((result.returncode, result.stderr), (1, '子路由没有响应，无法重启\n'))
         self.assertEqual(self.run_mesh('reboot', 'x').returncode, 1)
+
+
+class Dfs(MainRouter):
+    """Radar on the 5 GHz channel of the main router."""
+    BACKHAUL = 'phy1-ap3'
+    SETTINGS = {**MainRouter.ROUTER, **MainRouter.FORMED, **MainRouter.SATELLITE, 'wireless.mesh_bh': 'wifi-iface', 'wireless.mesh_bh.device': 'radio1',
+                'wireless.radio1.country': 'DE', 'wireless.radio1.channel': '100', 'wireless.radio1.htmode': 'HE160'}
+    TO_36 = {'freq': 5180, 'bcn_count': 10, 'center_freq1': 5210, 'bandwidth': 80, 'sec_channel_offset': 1, 'force': True}
+    TO_149 = {**TO_36, 'freq': 5745, 'center_freq1': 5775}
+    HOME = {'freq': 5500, 'bcn_count': 10, 'center_freq1': 5570, 'bandwidth': 160, 'sec_channel_offset': 1}
+    EVENT = '{ "radar-detected": {"frequency":5500,"width":5,"center1":5570,"center2":0} }\n'
+    # A switch puts the answers in the file "next" into effect. A subscription prints the file "events" once and stays, or ends at once if there is "ends".
+    UBUS = r"""#!/bin/sh
+case " $* " in
+    *" subscribe "*)
+        printf '%s\037' ubus "$@" "$(printf '\036')" >> "$MESH_ROOT/calls"
+        echo $$ >> "$MESH_ROOT/listeners"
+        [ ! -e "$MESH_ROOT/events" ] || { cat "$MESH_ROOT/events"; rm "$MESH_ROOT/events"; }
+        [ ! -e "$MESH_ROOT/ends" ] || exit 0
+        exec /bin/sleep 50 ;;
+    *" switch_chan "*) "$MESH_ROOT/bin/python/ubus" "$@"; status=$?; [ ! -e "$MESH_ROOT/next" ] || mv "$MESH_ROOT/next" "$MESH_ROOT/ubus.json"; exit $status ;;
+esac
+exec "$MESH_ROOT/bin/python/ubus" "$@"
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.write('hook', '')
+        (self.root / 'bin/python').mkdir()
+        (self.root / 'bin/ubus').rename(self.root / 'bin/python/ubus')
+        self.write('bin/ubus', self.UBUS, 0o755)
+        self.tool('iw', 'cat "$MESH_ROOT/channels"')
+        self.write(f'sys/class/net/{self.BACKHAUL}/phy80211/name', 'phy0\n')
+        self.replace(self.SETTINGS)
+        self.channels()
+        self.interface(self.BACKHAUL)
+        self.answer({f'hostapd.{self.BACKHAUL} switch_chan': None})
+        self.radio('DFS')
+        self.addCleanup(self.stop_listeners)
+
+    listeners, stop_listeners = Satellite.listeners, Satellite.stop_listeners
+
+    def interface(self, name):
+        self.answer({'network.wireless status': {'radio1': {'up': True, 'pending': False, 'interfaces': [
+            {'section': 'default_radio1', 'ifname': 'phy1-ap0'}, {'section': 'mesh_bh', 'ifname': name}]}}})
+
+    def radio(self, status, freq=5500, op_class=129):
+        state = json.loads((ROOT / 'tests/fixtures/mesh/hostapd-status-dfs.json').read_text(encoding='utf-8'))
+        self.answer({f'hostapd.{self.BACKHAUL} get_status': {**state, 'status': status, 'freq': freq, 'op_class': op_class}})
+
+    def next(self, *radio):
+        """What the radio does after a switch."""
+        before = (self.root / 'ubus.json').read_text(encoding='utf-8')
+        self.radio(*radio)
+        (self.root / 'ubus.json').rename(self.root / 'next')
+        self.write('ubus.json', before)
+
+    def channels(self, **states):
+        """The German channels of the fixture, some with another state: c116='available', c36='disabled' or c149='No IR'."""
+        text = (ROOT / 'tests/fixtures/mesh/iw-phy-channels-tr3600.txt').read_text(encoding='utf-8')
+        for name, state in states.items():
+            def changed(match):
+                if state == 'disabled':
+                    return match[1].rstrip() + ' (disabled)\n'
+                if state == 'No IR':
+                    return match[1] + '\t  No IR\n' + match[2]
+                return match[1] + re.sub('DFS state: [a-z]+', f'DFS state: {state}', match[2])
+            text, count = re.subn(rf'(\t\* \d+ MHz \[{name[1:]}\][^\n]*\n)((?:\t  [^\n]*\n)*)', changed, text)
+            self.assertEqual(count, 1)
+        self.write('channels', text)
+
+    def dfs(self, code, *args):
+        return self.main(f'. "{self.root}/usr/lib/tr3600-mesh/dfs.sh"\n{code}', *args)
+
+    def switches(self):
+        calls = [call for call in self.calls('ubus') if 'switch_chan' in call]
+        self.assertEqual({call[-3] for call in calls} - {f'hostapd.{self.BACKHAUL}'}, set())
+        return [json.loads(call[-1]) for call in calls]
+
+    def home(self):
+        return self.settings().get('tr3600_mesh.main.dfs_home')
+
+    def radar(self):
+        """Handle one radar; the switches it made and what is noted."""
+        self.write('calls', '')
+        result = self.dfs('dfs_on_radar')
+        self.log = result.stderr
+        return self.switches(), self.home()
+
+    # After a radar
+
+    def test_radar_with_cac_falls_back_to_80(self):
+        for changes, expected, freq in (({}, self.TO_36, 5180), ({'c36': 'disabled'}, self.TO_149, 5745), ({'c48': 'disabled'}, self.TO_149, 5745)):
+            with self.subTest(changes=changes):
+                self.replace(self.SETTINGS)
+                self.radio('DFS')
+                self.channels(**changes)
+                self.next('ENABLED', freq, 128)
+                self.assertEqual((self.radar(), self.log), (([expected], '100 HE160'), ''))
+                self.assertEqual(self.settings('wireless'), {key: value for key, value in self.SETTINGS.items() if key.startswith('wireless.')})
+                self.assertEqual([call for call in self.calls() if call[0] == 'wifi' or call[0] == 'ubus' and 'event' in call], [])
+
+    def test_radar_with_background_cac_does_nothing(self):
+        self.radio('ENABLED', 5180, 129)
+        self.assertEqual((self.radar(), self.log), (([], None), ''))
+        self.assertEqual(self.calls('sleep'), [['sleep', '1']] * 3)
+
+    def test_the_silence_may_begin_later(self):
+        for before in ('ENABLED', 'DISABLED', 'COUNTRY_UPDATE'):
+            with self.subTest(before=before):
+                self.replace(self.SETTINGS)
+                self.radio('ENABLED', 5180, 128)
+                (self.root / 'ubus.json').rename(self.root / 'next')
+                self.write('ubus.json', '{}')
+                self.interface(self.BACKHAUL)
+                self.answer({f'hostapd.{self.BACKHAUL} switch_chan': None})
+                self.radio('DFS')
+                (self.root / 'ubus.json').rename(self.root / 'silent')
+                self.write('ubus.json', (self.root / 'silent').read_text())
+                self.radio(before)
+                self.write('hook', '[ ! -e "$MESH_ROOT/silent" ] || mv "$MESH_ROOT/silent" "$MESH_ROOT/ubus.json"')
+                self.assertEqual(self.radar(), ([self.TO_36], '100 HE160'))
+
+    def test_nothing_is_done_without_a_free_channel_or_a_mesh(self):
+        self.channels(c40='disabled', c149='No IR')
+        self.assertEqual(self.radar(), ([], None))
+        self.assertIn('no channel without radar detection', self.log)
+        self.channels()
+        self.replace({key: value for key, value in self.SETTINGS.items() if self.ID not in key})
+        self.assertEqual((self.radar(), self.log), (([], None), ''))
+
+    def test_other_settings_during_a_radar_win(self):
+        self.radio('DISABLED')
+        silent = (self.root / 'ubus.json').read_text().replace('DISABLED', 'DFS')
+        self.write('silent', silent)
+        changed = {**self.SETTINGS, 'wireless.radio1.channel': '52'}
+        self.write('changed', json.dumps({'saved': changed, 'now': changed}))
+        self.write('hook', 'cp "$MESH_ROOT/silent" "$MESH_ROOT/ubus.json"; cp "$MESH_ROOT/changed" "$MESH_ROOT/uci.json"')
+        self.assertEqual(self.radar(), ([], None))
+
+    def test_the_fallback_is_not_wider_than_the_settings(self):
+        for htmode, center, width, offset in (('HE40', 5190, 40, 1), ('HT40-', 5190, 40, 1), ('VHT20', 5180, 20, 0), ('EHT80', 5210, 80, 1)):
+            with self.subTest(htmode=htmode):
+                self.replace({**self.SETTINGS, 'wireless.radio1.htmode': htmode})
+                self.radio('DFS')
+                self.next('ENABLED', 5180, 116)
+                self.assertEqual(self.radar(), ([{**self.TO_36, 'center_freq1': center, 'bandwidth': width, 'sec_channel_offset': offset}], f'100 {htmode}'))
+
+    def test_automatic_channel(self):
+        # With 80 MHz the fallback is as good as any other choice, so there is nothing to go back to.
+        for htmode, home in (('HE160', 'auto HE160'), ('HE80', None)):
+            with self.subTest(htmode=htmode):
+                self.replace({**self.SETTINGS, 'wireless.radio1.channel': 'auto', 'wireless.radio1.htmode': htmode})
+                self.radio('DFS')
+                self.next('ENABLED', 5180, 128)
+                self.assertEqual(self.radar(), ([self.TO_36], home))
+
+    def test_a_switch_that_failed_is_not_noted(self):
+        self.next('DISABLED')
+        self.assertEqual(self.radar(), ([self.TO_36], None))
+        self.assertIn('did not', self.log)
+        self.answer({f'hostapd.{self.BACKHAUL} switch_chan': 7})
+        self.radio('DFS')
+        self.assertEqual(self.radar(), ([self.TO_36], None))
+
+    def test_changes_of_others_are_not_saved(self):
+        self.replace(self.SETTINGS, {'tr3600_mesh.020000000abd': 'satellite'})
+        self.next('ENABLED', 5180, 128)
+        self.assertEqual(self.radar(), ([self.TO_36], None))
+        self.assertNotIn('tr3600_mesh.020000000abd', self.settings())
+        self.assertIn('tr3600_mesh.020000000abd', self.store()['now'])
+
+    # Going back
+
+    def lowered(self, home='100 HE160', **settings):
+        self.replace({**self.SETTINGS, 'tr3600_mesh.main.dfs_home': home, **settings})
+        self.radio('ENABLED', 5180, 128)
+        self.write('calls', '')
+
+    def available(self):
+        self.channels(c116='available', c120='available', c124='available', c128='available')
+
+    def dfs_status(self):
+        result = self.dfs('dfs_status')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return json.loads(result.stdout)
+
+    def test_restorable(self):
+        def restorable(channel, htmode):
+            return self.dfs('dfs_restorable "$@"', channel, htmode).returncode == 0
+        # 100 to 112 are available, 116 to 128 usable, 132 to 140 unavailable, 144 is disabled.
+        for channel, htmode, expected in ((100, 'HE160', False), (112, 'EHT80', True), (116, 'HE80', False), (116, 'HT20', False), (108, 'HT40+', True),
+                                          (36, 'HE160', True), (149, 'VHT80', True), (149, 'HE160', False), (132, 'HE40', False), (140, 'HE40', False),
+                                          ('auto', 'HE80', False), (38, 'HE80', False), (100, 'EHT320', False), (100, '', True)):
+            with self.subTest(channel=channel, htmode=htmode):
+                self.assertEqual(restorable(channel, htmode), expected)
+        self.channels(c116='available', c120='available', c124='available')
+        self.assertFalse(restorable(100, 'HE160'))
+        self.available()
+        self.assertTrue(restorable(100, 'HE160'))
+        self.write('channels', '')
+        self.assertFalse(restorable(36, 'HE80'))
+
+    def test_check_restores_automatically_only_when_available(self):
+        self.lowered()
+        self.assertEqual(self.dfs('dfs_check').returncode, 0)
+        self.assertEqual((self.switches(), self.home()), ([], '100 HE160'))
+        self.assertEqual(self.dfs_status(), {'downgraded': True, 'home': '100 HE160', 'auto': False})
+        self.available()
+        self.assertEqual(self.dfs_status(), {'downgraded': True, 'home': '100 HE160', 'auto': True})
+        # It would refuse this; without "force" the network then stays as it is.
+        self.dfs('dfs_check')
+        self.assertEqual((self.switches(), self.home()), ([self.HOME], '100 HE160'))
+        self.next('ENABLED', 5500, 129)
+        self.write('calls', '')
+        self.dfs('dfs_check')
+        self.assertEqual((self.switches(), self.home()), ([self.HOME], None))
+        self.assertEqual(self.dfs_status(), {'downgraded': False, 'home': '', 'auto': False})
+        self.assertEqual(self.calls('wifi'), [])
+
+    def test_a_home_on_the_same_channel(self):
+        self.lowered('36 HE160', **{'wireless.radio1.channel': '36'})
+        self.next('ENABLED', 5180, 129)
+        self.dfs('dfs_check')
+        self.assertEqual((self.switches(), self.home()), ([{**self.HOME, 'freq': 5180, 'center_freq1': 5250}], None))
+
+    def test_an_obsolete_home_is_forgotten(self):
+        self.available()
+        for name, settings, radio in (('channel', {'wireless.radio1.channel': '149'}, None), ('width', {'wireless.radio1.htmode': 'HE80'}, None),
+                                      ('restarted', {}, ('ENABLED', 5500, 129)), ('restarting', {}, ('DFS',)), ('wide', {}, ('ENABLED', 5180, 129))):
+            with self.subTest(name=name):
+                self.lowered(**settings)
+                if radio:
+                    self.radio(*radio)
+                self.assertFalse(self.dfs_status()['downgraded'])
+                self.assertEqual(self.dfs('dfs_check').returncode, 0)
+                self.assertEqual((self.switches(), self.home()), ([], None))
+
+    def test_check_waits_when_it_cannot_know(self):
+        self.available()
+        self.lowered()
+        self.radio('COUNTRY_UPDATE')
+        self.dfs('dfs_check')
+        self.assertFalse(self.dfs_status()['downgraded'])
+        # Somebody is about to change it.
+        self.lowered()
+        self.replace(self.store()['saved'], {'wireless.radio1.channel': '149'})
+        self.dfs('dfs_check')
+        # A pairing needs the channel to stay.
+        self.lowered()
+        self.answer({'service list': {'tr3600-mesh-pair': {'instances': {'pair': {'running': True}}}}})
+        self.dfs('dfs_check')
+        self.assertEqual((self.switches(), self.home()), ([], '100 HE160'))
+
+    def test_no_radar_costs_nothing(self):
+        self.assertEqual(self.dfs('dfs_check').returncode, 0)
+        self.assertEqual({call[0] for call in self.calls()}, {'uci'})
+
+    def test_the_command_line_has_it(self):
+        self.lowered()
+        self.assertEqual(self.status()['dfs'], {'downgraded': True, 'home': '100 HE160', 'auto': False})
+
+    def status(self):
+        return json.loads(self.run_mesh('status').stdout)
+
+    def test_restore160_reloads_wifi(self):
+        # "wifi reload" would do nothing, as no setting has changed.
+        for home, channel in (('100 HE160', '100'), ('auto HE160', 'auto')):
+            with self.subTest(home=home):
+                self.lowered(home, **{'wireless.radio1.channel': channel})
+                result = self.run_mesh('restore160')
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+                self.assertEqual((self.calls('wifi'), self.home(), self.switches()), ([['wifi', 'up', 'radio1']], None, []))
+
+    def test_restore160_is_refused_if_it_would_do_harm(self):
+        def refused(message, home='100 HE160'):
+            result = self.run_mesh('restore160')
+            self.assertEqual((result.returncode, self.calls('wifi'), self.home()), (1, [], home))
+            self.assertRegex(result.stderr, message)
+        # hostapd would wait on no channel at all, or take another one.
+        self.lowered()
+        self.channels(c104='unavailable')
+        refused('30 分钟')
+        self.channels()
+        self.radio('DISABLED')
+        refused('正在重新启动')
+        self.lowered()
+        self.replace(self.store()['saved'], {'wireless.radio1.channel': '149'})
+        refused('未保存')
+        self.lowered()
+        self.answer({'service list': {'tr3600-mesh-pair': {'instances': {'pair': {'running': True}}}}})
+        refused('正在添加')
+        self.answer({'service list': None})
+        self.radio('ENABLED', 5500, 129)
+        refused('无需恢复', None)
+        refused('无需恢复', None)
+
+    # The service
+
+    def watch(self):
+        os.environ['MESH_LOOP_ONCE'] = '1'
+        self.addCleanup(os.environ.pop, 'MESH_LOOP_ONCE', None)
+        result = self.run_mesh('radar')
+        self.assertEqual((result.returncode, result.stdout), (0, ''))
+        self.assertEqual(self.listeners(), [])
+        return [call[-1] for call in self.calls('ubus') if 'subscribe' in call]
+
+    def test_watch_handles_a_radar(self):
+        self.next('ENABLED', 5180, 128)
+        self.write('events', '{ "probe": {"address":"x"} }\n' + self.EVENT * 3)
+        started = time.time()
+        self.assertEqual(self.watch(), [f'hostapd.{self.BACKHAUL}'])
+        # It ended the subscription, which would have stayed for 50 seconds.
+        self.assertLess(time.time() - started, 40)
+        self.assertEqual((self.switches(), self.home()), ([self.TO_36], '100 HE160'))
+
+    def test_watch_ignores_other_events(self):
+        self.write('events', '{ "probe": {"ssid":"radar-detected"} }\n{ "x": {"radar-detected":{"frequency":1}} }\n')
+        self.write('ends', '')
+        self.watch()
+        self.assertEqual((self.switches(), self.home()), ([], None))
+
+    def test_watch_subscribes_again_without_a_busy_loop(self):
+        self.write('ends', '')
+        # The interface gets another name, and after some rounds the satellite goes.
+        self.write('sys/class/net/phy1-ap4/phy80211/name', 'phy0\n')
+        before = (self.root / 'ubus.json').read_text()
+        self.interface('phy1-ap4')
+        (self.root / 'ubus.json').rename(self.root / 'renamed')
+        self.write('ubus.json', before)
+        gone = {key: value for key, value in self.SETTINGS.items() if self.ID not in key}
+        self.write('gone', json.dumps({'saved': gone, 'now': gone}))
+        self.write('hook', 'echo >> "$MESH_ROOT/rounds"\ncase $(($(wc -l < "$MESH_ROOT/rounds"))) in 2) cp "$MESH_ROOT/renamed" "$MESH_ROOT/ubus.json" ;; 3) cp "$MESH_ROOT/gone" "$MESH_ROOT/uci.json" ;; esac')
+        self.assertEqual(self.run_mesh('radar').returncode, 0)
+        self.assertEqual([call[-1] for call in self.calls('ubus') if 'subscribe' in call], [f'hostapd.{self.BACKHAUL}'] * 2 + ['hostapd.phy1-ap4'])
+        self.assertEqual(self.calls('sleep'), [['sleep', '5']] * 3)
+
+    def test_watch_has_nothing_to_do_without_radar_channels(self):
+        self.write('channels', (ROOT / 'tests/fixtures/mesh/iw-phy-channels-tr3000.txt').read_text(encoding='utf-8'))
+        self.write('ends', '')
+        self.write('hook', 'kill -TERM $PPID')
+        self.assertNotEqual(self.run_mesh('radar').returncode, 0)
+        self.assertEqual([call for call in self.calls('ubus') if 'subscribe' in call], [])
+        self.assertEqual(self.calls('sleep'), [['sleep', '60']])
+
+    def test_watch_that_is_stopped_leaves_nothing(self):
+        env = {**os.environ, 'PATH': f"{self.root}/bin:{os.environ['PATH']}", 'MESH_ROOT': str(self.root)}
+        with subprocess.Popen(['sh', str(self.root / 'usr/libexec/tr3600-mesh'), 'radar'], env=env) as watch:
+            deadline = time.time() + 20
+            while not self.listeners() and time.time() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.2)
+            watch.send_signal(signal.SIGTERM)
+            self.assertNotEqual(watch.wait(10), 0)
+        self.assertEqual((self.listeners(), (self.root / 'var/run/tr3600-mesh/radar').exists()), ([], False))
 
 
 @unittest.skipUnless(shutil.which(UCODE[0]), 'ucode interpreter not found')

@@ -519,6 +519,7 @@ main_pair_steps() {
 		mesh_set "tr3600_mesh.$id" bssid "$1" model "$model" name "$name" mac "${lease% *}" hostkey "$hostkey" added "$added" &&
 		uci -q commit tr3600_mesh || return 1
 	sync
+	main_note_added "$id"
 	main_kept=$MAIN_KEPT
 	main_note provisioning '子路由已连接，正在发送设置'
 	if ! main_provision "$id"; then
@@ -573,7 +574,11 @@ main_staged() {
 }
 
 # Forget what is noted about a satellite that is new or gone.
-main_forget_notes() { rm -f "$MESH_RUN/$1.json" "$MESH_RUN/$1.sent" "$MAIN_HOME/$1.ip"; }
+main_forget_notes() { rm -f "$MESH_RUN/$1.json" "$MESH_RUN/$1.sent" "$MESH_RUN/$1.added" "$MAIN_HOME/$1.ip"; }
+
+# main_note_added <id>: as an uptime, as the clock may jump. After a restart main_missing
+# counts from the start of this router anyway.
+main_note_added() { fresh_note "$1.added" "$(fresh_uptime)"; }
 
 # main_note_sent <id> <hash>: the satellite has saved these settings, but still has to put them into effect.
 main_note_sent() { fresh_note "$1.sent" "$2 $(fresh_uptime)"; }
@@ -724,14 +729,15 @@ main_show() {
 # What to do about satellites that have not answered for a quarter of an hour. One may be
 # away for good if this router now uses a channel that the country it had does not allow.
 main_missing() {
-	local id line since now names=
+	local id line since added now names=
 	now=$(fresh_uptime)
 	for id in $(mesh_satellites); do
-		# Without a report since the start of this router, that counts.
+		# Without a report, the time since it was added counts, or since the start of this router.
 		line=$(cat "$MESH_RUN/$id.json" 2>/dev/null)
 		since=${line%%,*}
 		since=${since#*:}
-		[ $((now - ${since:-0})) -ge 900 ] || continue
+		added=$(cat "$MESH_RUN/$id.added" 2>/dev/null)
+		[ $((now - ${since:-${added:-0}})) -ge 900 ] || continue
 		line=$(mesh_saved "$id.name")
 		names="$names${names:+、}${line:-$id}"
 	done
