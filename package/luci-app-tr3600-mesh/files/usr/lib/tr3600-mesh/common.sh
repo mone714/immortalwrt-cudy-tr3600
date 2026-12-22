@@ -1,5 +1,8 @@
 # Shared by the main router and the satellites; sourced, not run.
 
+# Notes that are only of use until the next restart.
+MESH_RUN=/var/run/tr3600-mesh
+
 # The vendor element that carries a payload, as hostapd takes it. The scan drops
 # everything but printable ASCII, so nothing else may be sent.
 mesh_ie_hex() {

@@ -2,14 +2,17 @@
 
 The scan program needs the ucode interpreter; set UCODE to a command if it is not in PATH.
 """
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -23,7 +26,7 @@ SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 # The places the scripts use on a router. Longer names that start with one of them count too.
 PLACES = re.compile(r'(?<![\w.])/(?:usr/lib(?:exec)?/tr3600-mesh|etc/(?:tr3600-mesh|shadow|dropbear|init\.d)|var/run/tr3600-mesh'
-                    r'|sys/class/net|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
+                    r'|sys/class/net|proc/uptime|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
 
 # Every fake first adds its name and arguments to the calls. One write per call keeps them apart.
 FAKE_SHELL = '''#!/bin/sh
@@ -653,6 +656,596 @@ class FreshState(MeshShell):
                 self.assertEqual(lines.count('respawn 3600 5 0'), len(expected))
         self.assertEqual(self.execute('-c', script + 'service_triggers').stdout, 'tr3600_mesh wireless\n')
         self.assertIn('START=99\n', init.read_text())
+
+
+# Time passes only while a script sleeps, ten times as fast. The hook runs with the uptime in $now.
+# While the script waits for its listener to start, really wait for it.
+SLEEP = r"""
+run=$MESH_ROOT/var/run/tr3600-mesh
+if [ -e "$run/credentials" ]; then
+	until [ -e "$MESH_ROOT/listening" ]; do /bin/sleep 0.02; done
+else
+	rm -f "$MESH_ROOT/listening"
+fi
+read -r now rest < "$MESH_ROOT/proc/uptime"
+now=$((${now%%.*} + $1 * 10))
+echo "$now.25 9.00" > "$MESH_ROOT/proc/uptime.$$"
+mv "$MESH_ROOT/proc/uptime.$$" "$MESH_ROOT/proc/uptime"
+[ ! -e "$MESH_ROOT/hook" ] || . "$MESH_ROOT/hook"
+"""
+# Listens until it is killed, and prints the next of the files event1, event2... once WPS has started.
+LISTEN = r"""#!/bin/sh
+case " $* " in *" listen "*) ;; *) exec "$MESH_ROOT/bin/python/ubus" "$@" ;; esac
+printf '%s\037' ubus "$@" "$(printf '\036')" >> "$MESH_ROOT/calls"
+echo $$ >> "$MESH_ROOT/listeners"
+: > "$MESH_ROOT/listening"
+event="$MESH_ROOT/event$(($(wc -l < "$MESH_ROOT/listeners")))"
+until tail -n 1 "$MESH_ROOT/calls" | grep -q wps_start || [ -e "$MESH_ROOT/wps" ]; do /bin/sleep 0.02; done
+[ ! -e "$event" ] || cat "$event"
+exec /bin/sleep 50
+"""
+
+
+class Satellite(MeshShell):
+    """From an invitation to an access point of the main router, and back."""
+    OWN, OTHER = (':'.join(['02', '00', '00', '00', '00', end]) for end in ('0a', '0b'))
+    TOKEN = '0a1b2c3d'
+    SERVICES = 'openclash tr3600-failover quickstart startdhns ddns adguardhome https-dns-proxy tailscale tailscale-settings zerotier odhcpd'.split()
+    ODD = ('a b ', '"q\'', 'k=v;w', 'back\\slash\\n', '中文网络', '$(x) `y` %s')
+    KEY = 'ssh-ed25519 AAAA+/= root@main'
+    ROUTER = {
+        'tr3600_mesh.node': 'node', 'tr3600_mesh.main': 'main', 'tr3600_mesh.node.state': 'fresh',
+        'wireless.radio0': 'wifi-device', 'wireless.radio0.band': '2g', 'wireless.radio1': 'wifi-device', 'wireless.radio1.band': '5g',
+        'wireless.default_radio0': 'wifi-iface', 'wireless.default_radio0.device': 'radio0', 'wireless.default_radio0.mode': 'ap',
+        'wireless.default_radio1': 'wifi-iface', 'wireless.default_radio1.device': 'radio1', 'wireless.default_radio1.mode': 'ap',
+        'network.cfg010f15': 'device', 'network.cfg010f15.name': 'br-lan', 'network.cfg010f15.type': 'bridge', 'network.cfg010f15.ports': ['eth1'],
+        'network.lan': 'interface', 'network.lan.device': 'br-lan', 'network.lan.proto': 'static', 'network.lan.ipaddr': ['192.0.2.1/24'],
+        'network.lan.ip6assign': '60',
+        'network.wan': 'interface', 'network.wan.device': 'eth0', 'network.wan.proto': 'dhcp',
+        'network.wan6': 'interface', 'network.wan6.device': 'eth0', 'network.wan6.proto': 'dhcpv6',
+        'dhcp.lan': 'dhcp', 'dhcp.lan.interface': 'lan', 'dhcp.lan.dhcpv6': 'server', 'dhcp.lan.ra': 'server',
+        'system.cfg01e48a': 'system', 'system.cfg01e48a.hostname': 'ImmortalWrt', 'usteer.cfg01': 'usteer', 'usteer.cfg01.network': 'wan',
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.write('tmp/sysinfo/board_name', 'cudy,tr3000-v1\n')
+        self.write('proc/uptime', '1000.25 9.00\n')
+        self.write('epoch', '1700000000\n')
+        self.tool('date', 'cat "$MESH_ROOT/epoch"')
+        self.tool('sleep', SLEEP)
+        self.tool('setsid', 'exec "$@"')
+        (self.root / 'bin/python').mkdir()
+        (self.root / 'bin/ubus').rename(self.root / 'bin/python/ubus')
+        self.write('bin/ubus', LISTEN, 0o755)
+        self.configure(self.ROUTER)
+        self.radio()
+        self.answer({'session list': '{"ubus_rpc_session":"0","data":{}}', 'service event': None, 'wpa_supplicant.phy1-sta0 wps_start': None,
+                     **{f'hostapd.phy{n}-ap0 {method}': None for n in (0, 1) for method in ('set_vendor_elements', 'update_beacon')}})
+        for n, address in ((0, self.OTHER), (1, self.OWN)):
+            self.write(f'sys/class/net/phy{n}-ap0/address', address + '\n')
+        self.addCleanup(self.stop_listeners)
+
+    def stop_listeners(self):
+        for pid in self.listeners():
+            os.kill(pid, signal.SIGKILL)
+
+    def listeners(self):
+        """Those that still run."""
+        path = self.root / 'listeners'
+        pids = [int(line) for line in path.read_text().split()] if path.exists() else []
+        return [pid for pid in pids if subprocess.run(['ps', '-p', str(pid)], capture_output=True).returncode == 0]
+
+    def radio(self, *, pending=False, sta='phy1-sta0'):
+        self.answer({'network.wireless status': {
+            'radio0': {'up': True, 'pending': False, 'interfaces': [{'section': 'default_radio0', 'ifname': 'phy0-ap0'}]},
+            'radio1': {'up': True, 'pending': pending, 'interfaces': [{'section': 'default_radio1', 'ifname': 'phy1-ap0'},
+                                                                      *([{'section': 'mesh_bh_sta', 'ifname': sta}] if sta else [])]}}})
+
+    def replace(self, settings):
+        self.write('uci.json', json.dumps({'saved': settings, 'now': settings}))
+
+    def joining(self, credentials=False, since='1700000000'):
+        """As satellite_convert leaves it, some time ago."""
+        self.configure({'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': since, 'wireless.mesh_bh_sta': 'wifi-iface',
+                        'wireless.mesh_bh_sta.device': 'radio1', 'wireless.mesh_bh_sta.mode': 'sta', 'wireless.mesh_bh_sta.encryption': 'wps',
+                        'wireless.mesh_bh_sta.multi_ap': '1',
+                        **({'wireless.mesh_bh_sta.ssid': 'x', 'wireless.mesh_bh_sta.key': 'y' * 63} if credentials else {})})
+
+    def note(self, name, text):
+        self.write(f'var/run/tr3600-mesh/{name}', text)
+
+    def hook(self, code):
+        """Shell to run whenever a script sleeps."""
+        self.write('hook', code + '\n')
+
+    def functions(self, code, *args, stdin='', replaced=''):
+        libraries = ''.join(f'. "{self.root}/usr/lib/tr3600-mesh/{name}.sh"\n' for name in ('fresh', 'satellite'))
+        return self.run_common(libraries + replaced + '\n' + code, *args, stdin=stdin)
+
+    def option(self, name):
+        return self.settings().get(name)
+
+    def state(self):
+        return self.option('tr3600_mesh.node.state')
+
+    def resets(self):
+        return self.calls('firstboot') + self.calls('reboot')
+
+    def wps(self):
+        """The calls that are about WPS: listen or start."""
+        return ['listen' if 'listen' in call else 'start' for call in self.calls('ubus') if 'listen' in call or 'wps_start' in call]
+
+    def event(self, number, *credentials):
+        """What the listener hears in this round."""
+        self.write(f'event{number}', ''.join(json.dumps({'wps_credentials': item}, ensure_ascii=False) + '\n' for item in credentials))
+
+    def credentials(self, **changes):
+        return {'encryption': 'psk2', 'ssid': 'TR-MESH-0a1b2c', 'key': 'k' * 63, 'ifname': 'phy1-sta0', **changes}
+
+    def invite(self, *payloads):
+        """Let every scan find these."""
+        self.write('scan', ''.join(f'{self.OTHER}\t-50\t{payload}\n' for payload in payloads))
+        self.write('usr/libexec/tr3600-mesh-scan', FAKE_SHELL + 'cat "$MESH_ROOT/scan"\n[ ! -e "$MESH_ROOT/during-scan" ] || . "$MESH_ROOT/during-scan"\n', 0o755)
+
+    def payload(self, **changes):
+        band = {'ssid': 'Home', 'encryption': 'psk2', 'key': 'password', 'hidden': '0'}
+        values = {'version': '1', 'main_id': '020000000001', 'main_name': '客厅', 'main_pubkey': self.KEY, 'hostname': 'cudy-tr3000-000a',
+                  'root_hash': '$5$salt/.$ha/sh.', 'country': 'CN', 'backhaul_ssid': 'TR-MESH-0a1b2c', 'backhaul_key': 'b' * 63,
+                  **{f'fh_{name}_{key}': value for name in ('2g', '5g') for key, value in band.items()}}
+        return ''.join(f'{key}={value}\n' for key, value in {**values, **changes}.items() if value is not None)
+
+    def apply(self, payload):
+        """Send settings, and wait for the reload that follows the answer."""
+        result = self.run_mesh('apply', stdin=payload)
+        deadline = time.time() + 20
+        while result.returncode == 0 and (self.root / 'var/run/tr3600-mesh/reload').exists() and time.time() < deadline:
+            time.sleep(0.02)
+        return result
+
+    # The invitation
+
+    def loop(self):
+        """Run the loop of a fresh router for some rounds; the invitations it accepts."""
+        self.hook('[ $now -lt 1200 ] || echo "root:x:1::::::" > "$MESH_ROOT/etc/shadow"')
+        result = self.functions('fresh_loop', replaced='fresh_join() { echo "$1 $2"; uci set tr3600_mesh.node.state=joining; }')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout.splitlines()
+
+    def test_only_the_named_fresh_router_joins(self):
+        self.invite(f'1;invite;{self.OTHER};{self.TOKEN};CN', '1;fresh;tr3600')
+        self.assertEqual(self.loop(), [])
+        self.assertEqual(self.state(), 'standalone')
+        # Every second round only, as it takes the radio off its channel.
+        self.assertEqual(self.calls('tr3600-mesh-scan'), [['tr3600-mesh-scan', 'phy1-ap0']] * 2)
+        self.write('etc/shadow', 'root:::0:99999:7:::\n')
+        self.replace(self.ROUTER)
+        self.invite(f'1;invite;{self.OTHER};{self.TOKEN};CN', f'1;invite;{self.OWN};{self.TOKEN};CN', f'1;invite;{self.OWN};ffffffff;DE')
+        self.assertEqual(self.loop(), [f'{self.TOKEN} CN'])
+        self.write('etc/shadow', 'root:::0:99999:7:::\n')
+        self.write('calls', '')
+        for state in ('standalone', 'satellite'):
+            self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
+            self.run_mesh('daemon')
+            self.assertEqual((self.state(), self.calls('tr3600-mesh-scan')), (state, []))
+
+    def test_an_invitation_must_be_exact(self):
+        bad = [f'1;invite;{self.OWN};{rest}' for rest in ('', self.TOKEN, f'{self.TOKEN};', '0a1b2c3;CN', '0a1b2c3d4;CN', '0A1B2C3D;CN', '0a1b2c3g;CN', ';CN',
+               f'{self.TOKEN};cn', f'{self.TOKEN};CHN', f'{self.TOKEN};C1', f'{self.TOKEN};0', f'{self.TOKEN};CN;', f'{self.TOKEN};CN;x', f'{self.TOKEN};$(', '*;CN')]
+        bad += [f'2;invite;{self.OWN};{self.TOKEN};CN', f'1;invite;*;{self.TOKEN};CN', f'x1;invite;{self.OWN};{self.TOKEN};CN', f'1;invite;;{self.TOKEN};CN']
+        self.invite(*bad)
+        self.assertEqual(self.functions('fresh_invitation').stdout, '')
+        for country in ('00', 'DE'):
+            self.invite(*bad, f'1;invite;{self.OWN};{self.TOKEN};{country}')
+            self.assertEqual(self.functions('fresh_invitation').stdout, f'{self.TOKEN} {country}\n')
+
+    def test_a_login_during_the_scan_wins(self):
+        self.invite(f'1;invite;{self.OWN};{self.TOKEN};CN')
+        self.write('during-scan', 'echo "root:x:1::::::" > "$MESH_ROOT/etc/shadow"\n')
+        self.assertEqual(self.loop(), [])
+        self.assertEqual(self.state(), 'standalone')
+
+    # Becoming an access point
+
+    def convert(self, country='CN'):
+        result = self.functions('satellite_convert "$1" "$2"', self.TOKEN, country)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+
+    def test_convert_makes_an_access_point(self):
+        for name in self.SERVICES + ['dnsmasq', 'ustpd']:
+            self.write(f'etc/init.d/{name}', FAKE_SHELL, 0o755)
+        (self.root / 'etc/init.d/zerotier').unlink()
+        self.convert()
+        after = self.settings()
+        expected = {
+            'network.lan.proto': 'dhcp', 'network.lan.hostname': 'meshjoin-' + self.TOKEN, 'network.lan.ipaddr': None, 'network.lan.ip6assign': None,
+            'network.cfg010f15.ports': ['eth1', 'eth0'], 'network.cfg010f15.stp': '1',
+            'dhcp.lan.ignore': '1', 'dhcp.lan.dhcpv6': 'disabled', 'dhcp.lan.ra': 'disabled',
+            'wireless.radio0.country': 'CN', 'wireless.radio1.country': 'CN', 'wireless.radio0.background_radar': None, 'wireless.radio1.background_radar': '1',
+            'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000'}
+        self.assertEqual({key: after.get(key) for key in expected}, expected)
+        self.assertEqual({key: value for key, value in after.items() if key.startswith('wireless.mesh_bh_sta')}, {
+            'wireless.mesh_bh_sta': 'wifi-iface', 'wireless.mesh_bh_sta.device': 'radio1', 'wireless.mesh_bh_sta.mode': 'sta',
+            'wireless.mesh_bh_sta.network': 'lan', 'wireless.mesh_bh_sta.multi_ap': '1', 'wireless.mesh_bh_sta.encryption': 'wps'})
+        self.assertEqual([key for key in after if key.startswith('network.wan')], [])
+        for name in self.SERVICES:
+            self.assertEqual(self.calls(name), [] if name == 'zerotier' else [[name, 'disable'], [name, 'stop']])
+        self.assertEqual(self.calls('dnsmasq') + self.calls('ustpd'), [])
+
+    def test_convert_keeps_the_country_if_the_main_router_has_none(self):
+        self.convert('00')
+        self.assertEqual([key for key in self.settings('wireless') if key.endswith('.country')], [])
+
+    def test_convert_can_be_repeated_after_an_interruption(self):
+        self.convert()
+        whole = self.settings()
+        self.replace(self.ROUTER)
+        steps = len([call for call in self.calls('uci') if {'set', 'add_list', 'delete', 'commit'} & set(call)])
+        # Kill it right before a change, and start again with what was staged and saved.
+        self.write('bin/python/uci', FAKE_UCI, 0o755)
+        self.write('bin/uci', r"""#!/bin/sh
+case "$*" in
+	*set\ *|*add_list\ *|*delete\ *|*commit\ *)
+		n=$(($(cat "$MESH_ROOT/n") - 1))
+		echo $n > "$MESH_ROOT/n"
+		[ $n -ne 0 ] || { kill -9 "$(cat "$MESH_ROOT/main")"; exit 1; } ;;
+esac
+exec "$MESH_ROOT/bin/python/uci" "$@"
+""", 0o755)
+        self.assertGreater(steps, 25)
+        for last in [2, 3, *range(6, steps + 1, 7)]:
+            with self.subTest(last=last):
+                self.replace(self.ROUTER)
+                self.write('n', str(last))
+                killed = self.functions('echo $$ > "$MESH_ROOT/main"\nsatellite_convert "$1" CN', self.TOKEN)
+                self.assertEqual(killed.returncode, -9)
+                self.convert()
+                self.assertEqual(self.settings(), whole)
+
+    def test_a_router_without_the_needed_parts_stays_fresh(self):
+        for missing in ('wireless.radio1.band', 'network.cfg010f15.type'):
+            settings = {key: value for key, value in self.ROUTER.items() if key != missing}
+            self.replace(settings)
+            result = self.functions('fresh_join "$1" CN', self.TOKEN)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.settings(), settings)
+            self.assertEqual(self.calls('reload_config') + self.resets(), [])
+            self.assertFalse((self.root / 'var/run/tr3600-mesh/convert').exists())
+
+    def test_the_whole_way_from_the_invitation(self):
+        self.invite(f'1;invite;{self.OWN};{self.TOKEN};CN')
+        self.event(1, self.credentials())
+        self.hook('[ -z "$(uci -q get wireless.mesh_bh_sta.ssid)" ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+        result = self.run_mesh('daemon')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertEqual(self.option('wireless.mesh_bh_sta.ssid'), 'TR-MESH-0a1b2c')
+        steps = [call[0] for call in self.calls() if call[0] in ('reload_config', 'wifi') or 'listen' in call]
+        self.assertEqual(steps, ['reload_config', 'ubus', 'wifi'])
+        # The mark is gone before anything else happens.
+        names = [' '.join(call) for call in self.calls()]
+        self.assertLess(max(n for n, call in enumerate(names) if 'update_beacon' in call), min(n for n, call in enumerate(names) if 'state=joining' in call))
+        self.assertEqual((self.resets(), self.listeners()), ([], []))
+        self.assertEqual(list((self.root / 'var/run/tr3600-mesh').iterdir()), [])
+
+    # The backhaul
+
+    def test_credentials_connect_the_backhaul(self):
+        for ssid, key in (self.ODD[1:3], self.ODD[3:5], self.ODD[-1::-5]):
+            key += '12345678'
+            with self.subTest(ssid=ssid, key=key):
+                self.stop_listeners()
+                for name in ('listeners', 'listening'):
+                    (self.root / name).unlink(missing_ok=True)
+                self.write('calls', '')
+                self.replace(self.ROUTER)
+                self.joining()
+                self.note('deadline', '9999')
+                self.event(1, self.credentials(ifname='phy0-sta0', ssid='wrong'), self.credentials(ssid=None), self.credentials(key=None),
+                           self.credentials(ssid='two\nlines'), self.credentials(encryption='none'), self.credentials(ssid=ssid, key=key), self.credentials(ssid='late'))
+                result = self.functions('satellite_pair')
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+                self.assertEqual({name: self.option('wireless.mesh_bh_sta.' + name) for name in ('ssid', 'key', 'encryption', 'wds', 'multi_ap')},
+                                 {'ssid': ssid, 'key': key, 'encryption': 'psk2', 'wds': '1', 'multi_ap': '1'})
+                self.assertEqual(self.wps(), ['listen', 'start'])
+                self.assertEqual([call[-1] for call in self.calls('ubus') if 'wps_start' in call], ['{"multi_ap":true}'])
+                self.assertEqual(self.calls('wifi'), [['wifi', 'reload']])
+                self.assertEqual(self.listeners(), [])
+
+    def test_wps_without_an_event_starts_again(self):
+        self.joining()
+        self.note('deadline', '9999')
+        self.event(1, self.credentials(ifname='other'), {})
+        self.event(2, self.credentials())
+        self.hook('[ -z "$(uci -q get wireless.mesh_bh_sta.ssid)" ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+        self.assertEqual(self.functions('fresh_continue').returncode, 0)
+        self.assertEqual(self.wps(), ['listen', 'start'] * 2)
+        self.assertEqual((self.option('wireless.mesh_bh_sta.key'), self.listeners(), self.resets()), ('k' * 63, [], []))
+
+    def test_wps_waits_for_the_interface(self):
+        self.joining()
+        for state in ({'sta': None}, {'pending': True}):
+            self.radio(**state)
+            self.assertNotEqual(self.functions('satellite_pair').returncode, 0)
+            self.assertEqual(self.wps(), [])
+        self.radio(sta='phy9-sta0')
+        self.assertNotEqual(self.functions('satellite_pair').returncode, 0)
+        self.assertEqual((self.wps(), self.listeners()), (['listen', 'start'], []))
+
+    def test_a_daemon_that_is_stopped_leaves_no_listener(self):
+        self.joining()
+        self.note('deadline', '99999')
+        env = {**os.environ, 'PATH': f"{self.root}/bin:{os.environ['PATH']}", 'MESH_ROOT': str(self.root)}
+        # Time stands still here, so that the round does not end by itself.
+        self.tool('sleep', '/bin/sleep 0.1')
+        with subprocess.Popen(['sh', str(self.root / 'usr/libexec/tr3600-mesh'), 'daemon'], env=env) as daemon:
+            deadline = time.time() + 20
+            while 'start' not in self.wps() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(self.listeners()), 1)
+            daemon.send_signal(signal.SIGTERM)
+            self.assertNotEqual(daemon.wait(20), 0)
+        self.assertEqual((self.listeners(), self.state(), self.resets()), ([], 'joining', []))
+
+    # Time
+
+    def test_join_times_out_to_factory(self):
+        for credentials in (False, True):
+            with self.subTest(credentials=credentials):
+                self.write('calls', '')
+                self.write('proc/uptime', '1000.25 9.00\n')
+                self.replace(self.ROUTER)
+                self.joining(credentials)
+                self.note('deadline', '1300')
+                result = self.functions('fresh_continue')
+                self.assertEqual((result.returncode, result.stdout), (0, ''))
+                self.assertIn('resetting', result.stderr)
+                self.assertEqual(self.resets(), [['firstboot', '-y'], ['reboot']])
+                self.assertEqual(self.listeners(), [])
+                self.assertLess(float((self.root / 'proc/uptime').read_text().split()[0]), 1350)
+
+    def test_the_time_limit_can_be_set(self):
+        for limit, resets in (('', []), ('MESH_JOIN_TIMEOUT=90', [['firstboot', '-y'], ['reboot']])):
+            self.write('calls', '')
+            self.replace(self.ROUTER)
+            self.write('proc/uptime', '1000.25 9.00\n')
+            # The main router answers after 200 seconds.
+            self.hook('[ $now -lt 1200 ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+            self.functions('fresh_join "$1" CN', self.TOKEN, replaced=limit)
+            self.assertEqual(self.resets(), resets)
+
+    def test_a_clock_that_jumps_ahead_does_not_end_joining(self):
+        self.hook('echo 1900000000 > "$MESH_ROOT/epoch"\n[ $now -lt 1200 ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+        result = self.functions('fresh_join "$1" CN', self.TOKEN)
+        self.assertEqual((result.returncode, self.state(), self.resets()), (0, 'satellite', []))
+        # The next daemon of the same start does not ask the clock either.
+        self.replace(self.ROUTER)
+        self.joining(credentials=True)
+        self.write('proc/uptime', '1100.25 9.00\n')
+        self.note('deadline', '1300')
+        self.assertEqual((self.functions('fresh_continue').returncode, self.resets()), (0, []))
+        # After a restart the clock is asked once.
+        self.replace(self.ROUTER)
+        self.joining(credentials=True)
+        self.write('epoch', '1700000100\n')
+        self.write('proc/uptime', '30.25 9.00\n')
+        self.hook('echo 1900000000 > "$MESH_ROOT/epoch"\n[ $now -lt 200 ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+        self.assertEqual((self.functions('fresh_continue').returncode, self.resets()), (0, []))
+
+    def test_join_survives_a_restart(self):
+        self.joining()
+        for passed, expired in ((100, False), (400, True), (300, True), (299, False), (-5000, False), (10 ** 8, True)):
+            with self.subTest(passed=passed):
+                (self.root / 'var/run/tr3600-mesh/deadline').unlink(missing_ok=True)
+                self.write('calls', '')
+                self.write('epoch', f'{1700000000 + passed}\n')
+                self.write('proc/uptime', '40.25 9.00\n')
+                result = self.functions('fresh_expired')
+                self.assertEqual((result.returncode == 0, result.stderr), (expired, ''))
+                # A clock that was behind gives a whole new period, but not an endless one.
+                self.assertEqual((self.root / 'var/run/tr3600-mesh/deadline').read_text(), f'{max(0, 340 - max(0, passed))}\n')
+        for passed, rounds, resets in ((100, ['listen', 'start'], []), (400, [], [['firstboot', '-y'], ['reboot']])):
+            (self.root / 'var/run/tr3600-mesh/deadline').unlink(missing_ok=True)
+            self.write('calls', '')
+            self.write('epoch', f'{1700000000 + passed}\n')
+            self.write('proc/uptime', '40.25 9.00\n')
+            self.hook('[ $now -lt 100 ] || { uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }')
+            self.assertEqual(self.functions('fresh_continue').returncode, 0)
+            self.assertEqual((self.wps(), self.resets()), (rounds, resets))
+            self.joining()
+
+    def test_a_new_daemon_goes_on_where_the_last_one_was(self):
+        done = '{ uci set tr3600_mesh.node.state=satellite; uci commit tr3600_mesh; }'
+        # The conversion was cut short, and nothing was reloaded yet.
+        self.configure({'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000'})
+        self.note('convert', f'{self.TOKEN} CN\n')
+        self.note('deadline', '1300')
+        self.hook(done)
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual((self.option('network.lan.hostname'), len(self.calls('reload_config')), self.resets()), ('meshjoin-' + self.TOKEN, 1, []))
+        self.assertFalse((self.root / 'var/run/tr3600-mesh/convert').exists())
+        # The credentials were staged but not saved, and Wi-Fi was not told.
+        self.replace(self.ROUTER)
+        self.joining()
+        saved = self.settings()
+        self.joining(credentials=True)
+        self.write('uci.json', json.dumps({'saved': saved, 'now': self.settings()}))
+        self.note('deadline', '9999')
+        self.write('calls', '')
+        self.hook(f'[ $now -lt 1200 ] || {done}')
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual((self.wps(), self.calls('wifi'), self.calls('reload_config'), self.resets()), ([], [['wifi', 'reload']], [], []))
+        self.assertEqual(self.option('wireless.mesh_bh_sta.ssid'), 'x')
+
+    def test_power_cut_before_the_router_was_an_access_point(self):
+        self.configure({'tr3600_mesh.node.state': 'joining', 'tr3600_mesh.node.joining_since': '1700000000'})
+        self.assertEqual(self.run_mesh('daemon').returncode, 0)
+        self.assertEqual(self.resets(), [['firstboot', '-y'], ['reboot']])
+
+    # The settings of the main router
+
+    def test_apply_writes_everything(self):
+        self.write('etc/shadow', 'root:::0:99999:7:::\ndaemon:*:0:0:99999:7:::\nroot2::1:::::\n')
+        self.write('etc/dropbear/authorized_keys', 'ssh-rsa AAAA old\n')
+        self.write('etc/init.d/usteer', FAKE_SHELL, 0o755)
+        self.joining(credentials=True)
+        self.write('bin/env-apply', f'#!/bin/sh\nSSH_CLIENT="192.0.2.7 50000 22" exec sh "{self.root}/usr/libexec/tr3600-mesh" apply\n', 0o755)
+        payload = self.payload(fh_2g_ssid='Home 2', fh_2g_encryption='none', fh_2g_key='', fh_2g_hidden='1', fh_5g_encryption='sae-mixed')
+        applied = hashlib.md5(payload.encode()).hexdigest()
+        result = self.execute(self.root / 'bin/env-apply', stdin=payload)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f'ok {applied}\n', ''))
+        expected = {
+            'wireless.default_radio0.ssid': 'Home 2', 'wireless.default_radio0.encryption': 'none', 'wireless.default_radio0.key': None, 'wireless.default_radio0.hidden': '1',
+            'wireless.default_radio1.ssid': 'Home', 'wireless.default_radio1.encryption': 'sae-mixed', 'wireless.default_radio1.key': 'password', 'wireless.default_radio1.hidden': '0',
+            **{f'wireless.default_radio{n}.{name}': '1' for n in (0, 1) for name in ('ieee80211k', 'bss_transition')},
+            'wireless.radio0.country': 'CN', 'wireless.radio1.country': 'CN',
+            'wireless.mesh_bh_sta.ssid': 'TR-MESH-0a1b2c', 'wireless.mesh_bh_sta.key': 'b' * 63, 'wireless.mesh_bh_sta.encryption': 'psk2',
+            'system.cfg01e48a.hostname': 'cudy-tr3000-000a', 'network.lan.hostname': 'cudy-tr3000-000a', 'usteer.cfg01.network': 'lan',
+            'tr3600_mesh.node.state': 'satellite', 'tr3600_mesh.node.joining_since': None, 'tr3600_mesh.link': 'link', 'tr3600_mesh.link.main_id': '020000000001',
+            'tr3600_mesh.link.main_name': '客厅', 'tr3600_mesh.link.main_ip': '192.0.2.7', 'tr3600_mesh.link.applied': applied}
+        after = self.settings()
+        self.assertEqual({key: after.get(key) for key in expected}, expected)
+        self.assertEqual((self.root / 'etc/shadow').read_text(), 'root:$5$salt/.$ha/sh.:::0:99999:7:::\ndaemon:*:0:0:99999:7:::\nroot2::1:::::\n'.replace(':::0', '::0'))
+        self.assertEqual((self.root / 'etc/dropbear/authorized_keys').read_text(), self.KEY + '\n')
+        for name in ('etc/shadow', 'etc/dropbear/authorized_keys'):
+            self.assertEqual((self.root / name).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(list((self.root / 'etc').glob('shadow*')) + list((self.root / 'etc/dropbear').iterdir())), 2)
+        deadline = time.time() + 20
+        while (self.root / 'var/run/tr3600-mesh/reload').exists() and time.time() < deadline:
+            time.sleep(0.02)
+        # After the answer, apart from the session, and not at once.
+        names = [call[0] for call in self.calls()]
+        self.assertEqual(names[names.index('setsid'):], ['setsid', 'sleep', 'usteer', 'usteer', 'reload_config'])
+        self.assertEqual([call[1] for call in self.calls('usteer')], ['enable', 'start'])
+
+    def test_apply_keeps_odd_values(self):
+        names = ('tr3600_mesh.link.main_name', 'wireless.default_radio0.ssid', 'wireless.default_radio1.ssid', 'wireless.default_radio0.key', 'wireless.default_radio1.key')
+        for turn in range(0, len(self.ODD), 2):
+            values = [self.ODD[(turn + n) % len(self.ODD)] for n in range(5)]
+            with self.subTest(values=values):
+                self.joining()
+                keys = ('main_name', 'fh_2g_ssid', 'fh_5g_ssid', 'fh_2g_key', 'fh_5g_key')
+                result = self.apply(self.payload(**dict(zip(keys, values))))
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual([self.option(name) for name in names], values)
+
+    def test_apply_that_was_killed_is_not_taken_for_done(self):
+        self.joining()
+        payload = self.payload()
+        # What it leaves if that happens right before the state is saved.
+        saved = self.settings()
+        self.write('uci.json', json.dumps({'saved': saved, 'now': {**saved, 'tr3600_mesh.node.state': 'satellite', 'tr3600_mesh.link': 'link',
+                                                                   'tr3600_mesh.link.applied': hashlib.md5(payload.encode()).hexdigest()}}))
+        self.assertEqual(self.apply(payload).returncode, 0)
+        self.assertEqual((self.state(), self.option('wireless.default_radio1.ssid'), len(self.calls('reload_config'))), ('satellite', 'Home', 1))
+
+    def test_apply_without_a_country_or_password(self):
+        self.joining()
+        self.configure({'wireless.radio0.country': 'DE'})
+        self.assertEqual(self.apply(self.payload(country='00', root_hash='')).returncode, 0)
+        self.assertNotIn('wireless.radio0.country', self.settings())
+        self.assertEqual((self.root / 'etc/shadow').read_text(), 'root:::0:99999:7:::\n')
+
+    def refused(self, payload):
+        """Send settings that must change nothing."""
+        before = self.settings(), (self.root / 'etc/shadow').read_text()
+        self.write('calls', '')
+        result = self.run_mesh('apply', stdin=payload)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertRegex(result.stderr, '^tr3600-mesh: .+\n$')
+        self.assertEqual((self.settings(), (self.root / 'etc/shadow').read_text()), before)
+        self.assertEqual([call for call in self.calls('uci') if 'set' in call or 'commit' in call], [])
+        self.assertFalse((self.root / 'etc/dropbear/authorized_keys').exists())
+        self.assertEqual(self.calls('setsid') + self.calls('reload_config') + self.calls('wifi'), [])
+
+    def test_apply_rejects_bad_payloads(self):
+        self.joining()
+        good = self.payload()
+        bad = {'empty': '', 'unknown key': good + 'extra=1\n', 'no value': good + 'x\n', 'cut': good[:-1], 'shorter': good[:good.index('fh_5g_key')],
+               'twice': good + 'version=1\n', 'order': ''.join(reversed(good.splitlines(True)))}
+        for name, value in (('version', '2'), ('version', None), ('backhaul_ssid', None), ('backhaul_ssid', ''), ('backhaul_ssid', 'x' * 33), ('backhaul_key', 'short'),
+                            ('main_id', ''), ('main_pubkey', 'command="x" ssh-ed25519 AAAA'), ('hostname', ''), ('hostname', 'a b'), ('hostname', 'x' * 64),
+                            ('root_hash', 'x:0'), ('root_hash', 'a|b'), ('root_hash', 'a&b'), ('country', 'cn'), ('country', ''), ('fh_2g_ssid', ''), ('fh_5g_ssid', '中' * 11),
+                            ('fh_2g_encryption', 'wpa2'), ('fh_2g_encryption', ''), ('fh_5g_encryption', 'psk2 x'), ('fh_5g_key', ''), ('fh_5g_hidden', '2')):
+            bad[f'{name}={value}'] = self.payload(**{name: value})
+        for name, payload in bad.items():
+            with self.subTest(name):
+                self.refused(payload)
+
+    def test_apply_needs_a_router_that_fits(self):
+        for state in ('fresh', 'standalone'):
+            self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
+            self.refused(self.payload())
+        for missing in ('wireless.default_radio1', 'wireless.mesh_bh_sta', 'wireless.radio0', 'usteer.cfg01', 'network.lan'):
+            with self.subTest(missing=missing):
+                self.replace(self.ROUTER)
+                self.joining()
+                self.replace({key: value for key, value in self.settings().items() if key != missing and not key.startswith(missing + '.')})
+                self.refused(self.payload())
+
+    def test_apply_that_cannot_be_saved_does_not_count(self):
+        self.joining()
+        before = self.settings()
+        self.write('commit-fails', '')
+        result = self.run_mesh('apply', stdin=self.payload())
+        self.assertEqual((result.returncode != 0, result.stdout, self.settings()), (True, '', before))
+        self.assertEqual(self.run_common('mesh_state').stdout, 'joining\n')
+        (self.root / 'commit-fails').unlink()
+        self.assertEqual(self.apply(self.payload()).returncode, 0)
+
+    def test_apply_twice_reloads_nothing(self):
+        self.joining()
+        first = self.apply(self.payload())
+        self.assertEqual(first.returncode, 0)
+        before = self.settings()
+        self.write('calls', '')
+        second = self.apply(self.payload())
+        self.assertEqual((second.returncode, second.stdout), (0, first.stdout))
+        self.assertEqual(self.calls('setsid') + self.calls('reload_config') + self.calls('wifi') + self.calls('usteer'), [])
+        self.assertEqual([call for call in self.calls('uci') if 'commit' in call], [])
+        self.assertEqual(self.settings(), before)
+        self.assertEqual(self.apply(self.payload(fh_5g_key='another one')).returncode, 0)
+        self.assertEqual((len(self.calls('reload_config')), self.option('wireless.default_radio1.key')), (1, 'another one'))
+        # Saved, but the reload did not take place.
+        self.write('calls', '')
+        self.note('reload', '')
+        self.assertEqual(self.apply(self.payload(fh_5g_key='another one')).returncode, 0)
+        self.assertEqual(len(self.calls('reload_config')), 1)
+
+    # Reporting and leaving
+
+    def report(self):
+        result = self.run_mesh('report')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return json.loads(result.stdout)
+
+    def test_report(self):
+        self.joining(credentials=True)
+        self.configure({'tr3600_mesh.node.state': 'satellite', 'tr3600_mesh.link': 'link', 'tr3600_mesh.link.applied': 'f' * 32, 'system.cfg01e48a.hostname': 'a"b\\c'})
+        self.tool('iw', f"""case "$2 $3" in
+"phy1-sta0 link") printf 'Connected to %s (on phy1-sta0)\\n\\tSSID: signal: -1 dBm\\n\\tfreq: 5180.0\\n\\tsignal: -48 dBm\\n\\trx bitrate: 1200.9 MBit/s 80MHz HE-MCS 11 HE-NSS 2\\n\\ttx bitrate: (unknown)\\n' '{self.OTHER}' ;;
+"phy0-ap0 station") printf 'Station %s (on phy0-ap0)\\n\\tsignal:  \\t-50 dBm\\nStation %s (on phy0-ap0)\\n' x y ;;
+"phy1-ap0 station") printf 'Station %s (on phy1-ap0)\\n' z ;;
+esac""")
+        self.write('sys/class/net/phy1-sta0/brport/state', '3\n')
+        self.assertEqual(self.report(), {'id': self.OWN.replace(':', ''), 'model': 'tr3000', 'hostname': 'a"b\\c', 'applied': 'f' * 32, 'backhaul': 'wireless',
+                                         'signal': -48, 'rx_rate': 1200.9, 'tx_rate': None, 'clients': 3})
+
+    def test_report_says_wired_when_backhaul_port_is_blocked(self):
+        for state, expected in (('4', 'wired'), ('3', 'wireless')):
+            self.write('sys/class/net/phy1-sta0/brport/state', state + '\n')
+            self.assertEqual(self.report()['backhaul'], expected)
+        self.tool('iw', 'echo "Not connected."')
+        self.radio(sta=None)
+        report = self.report()
+        self.assertEqual((report['backhaul'], report['signal'], report['rx_rate'], report['clients']), ('wired', None, None, 0))
+
+    def test_leave_resets(self):
+        for state, expected in (('satellite', [['firstboot', '-y'], ['reboot']]), ('joining', [['firstboot', '-y'], ['reboot']]), ('standalone', []), ('fresh', [])):
+            self.write('calls', '')
+            self.replace({**self.ROUTER, 'tr3600_mesh.node.state': state})
+            result = self.run_mesh('leave')
+            self.assertEqual((result.returncode == 0, self.resets()), (bool(expected), expected))
 
 
 # Answers of the kernel, one step per attempt to scan. Sleeping only leaves a note.

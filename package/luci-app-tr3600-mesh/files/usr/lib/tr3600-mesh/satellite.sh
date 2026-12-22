@@ -1,0 +1,320 @@
+# A router that belongs to a mesh: an access point whose settings come from the
+# main router. Needs common.sh and fresh.sh; sourced, not run.
+
+# What would compete with the main router, or needs to be one.
+SATELLITE_OFF='openclash tr3600-failover quickstart startdhns ddns adguardhome https-dns-proxy tailscale tailscale-settings zerotier odhcpd'
+
+# The payload of the main router: these keys in this order.
+SATELLITE_KEYS=' version main_id main_name main_pubkey hostname root_hash country backhaul_ssid backhaul_key fh_2g_ssid fh_2g_encryption fh_2g_key fh_2g_hidden fh_5g_ssid fh_5g_encryption fh_5g_key fh_5g_hidden'
+
+satellite_fail() {
+	echo "tr3600-mesh: $1" >&2
+	return 1
+}
+
+# satellite_set <section> <option> <value>...: stage options; an empty value deletes one.
+satellite_set() {
+	local section=$1
+	shift
+	while [ $# -gt 0 ]; do
+		uci -q set "$section.$1=$2" || return 1
+		shift 2
+	done
+}
+
+# Forget what is staged but not committed.
+satellite_revert() {
+	local config
+	for config in "$@"; do uci -q revert "$config"; done
+	return 1
+}
+
+# The section of the bridge of the LAN.
+satellite_bridge() {
+	local device section
+	device=$(uci -q get network.lan.device) || return 1
+	for section in $(mesh_sections device network); do
+		[ "$(uci -q get "network.$section.name")" = "$device" ] && [ "$(uci -q get "network.$section.type")" = bridge ] || continue
+		echo "$section"
+		return 0
+	done
+	return 1
+}
+
+# satellite_convert <token> <country>: turn a fresh router into an access point
+# that waits for the credentials of the backhaul. May be run again after it was
+# interrupted. The state comes first, so that from then on a time limit applies, and
+# Wi-Fi last, so that mesh_bh_sta stands for the whole.
+satellite_convert() {
+	local radio bridge ports name device option
+	radio=$(mesh_radio 5g) && bridge=$(satellite_bridge) || { satellite_fail 'there is no 5 GHz radio or no bridge'; return 1; }
+	if [ "$(mesh_state)" != joining ]; then
+		uci -q get tr3600_mesh.node >/dev/null || uci -q set tr3600_mesh.node=node
+		satellite_set tr3600_mesh.node joining_since "$(date +%s)" state joining || { satellite_revert tr3600_mesh; return 1; }
+	fi
+	# Always, as uci also shows a state that an interrupted run did not save.
+	uci -q commit tr3600_mesh || { satellite_revert tr3600_mesh; return 1; }
+
+	for name in $SATELLITE_OFF; do
+		[ -x "/etc/init.d/$name" ] || continue
+		"/etc/init.d/$name" disable
+		"/etc/init.d/$name" stop
+	done >/dev/null 2>&1
+
+	# The port first: once wan is gone, nothing tells which one it was.
+	for name in wan wan6; do
+		device=$(uci -q get "network.$name.device")
+		ports=$(uci -q get "network.$bridge.ports")
+		case "$device" in ''|@*) continue ;; esac
+		case " $ports " in *" $device "*) ;; *) uci -q add_list "network.$bridge.ports=$device" || return 1 ;; esac
+	done
+	for name in wan wan6; do
+		! uci -q get "network.$name" >/dev/null || uci -q delete "network.$name" || return 1
+	done
+	# With DHCP, ipaddr would be the address to ask for.
+	for option in ipaddr netmask gateway broadcast dns ip6assign ip6addr; do
+		uci -q delete "network.lan.$option"
+	done
+	satellite_set network.lan proto dhcp hostname "meshjoin-$1" && satellite_set "network.$bridge" stp 1 || return 1
+	uci -q get dhcp.lan >/dev/null || uci -q set dhcp.lan=dhcp || return 1
+	satellite_set dhcp.lan interface lan ignore 1 dhcpv6 disabled ra disabled &&
+		uci -q commit network && uci -q commit dhcp || return 1
+
+	uci -q set wireless.mesh_bh_sta=wifi-iface &&
+		satellite_set wireless.mesh_bh_sta device "$radio" mode sta network lan multi_ap 1 encryption wps &&
+		satellite_set "wireless.$radio" background_radar 1 || return 1
+	if [ "$2" != 00 ]; then
+		# The main router may use a channel that is only allowed in its country.
+		for name in 2g 5g; do
+			radio=$(mesh_radio "$name") || continue
+			satellite_set "wireless.$radio" country "$2" || return 1
+		done
+	fi
+	uci -q commit wireless
+}
+
+# satellite_credentials <ssid> <key>: connect to the backhaul of the main router.
+satellite_credentials() {
+	[ -n "$1" ] && [ -n "$2" ] || return 1
+	# The name last: for a daemon that starts after an interruption it stands for the whole.
+	satellite_set wireless.mesh_bh_sta key "$2" encryption psk2 wds 1 multi_ap 1 ssid "$1" && uci -q commit wireless ||
+		{ satellite_revert wireless; return 1; }
+	wifi reload
+}
+
+# satellite_received <interface>: use the first event on stdin that has credentials for it.
+satellite_received() {
+	local event ssid key
+	while IFS= read -r event; do
+		[ "$(printf '%s\n' "$event" | jsonfilter -q -e '@.wps_credentials.ifname')" = "$1" ] || continue
+		# The backhaul has a password, so this is from somebody else.
+		[ "$(printf '%s\n' "$event" | jsonfilter -q -e '@.wps_credentials.encryption')" = psk2 ] || continue
+		ssid=$(printf '%s\n' "$event" | jsonfilter -q -e '@.wps_credentials.ssid')
+		key=$(printf '%s\n' "$event" | jsonfilter -q -e '@.wps_credentials.key')
+		# A line break would end up as another line in the configuration of the supplicant.
+		case "$ssid$key" in *'
+'*) continue ;; esac
+		satellite_credentials "$ssid" "$key" && return 0
+	done
+	return 1
+}
+
+# One round of WPS. Fails if there are no credentials after it. The supplicant
+# reports them only as an event, so somebody has to listen before WPS starts.
+satellite_pair() {
+	local ifname radio events="$MESH_RUN/credentials" listener end alive status=1
+	# It takes a while until the interface is there, and a reload would end WPS.
+	ifname=$(mesh_ifname mesh_bh_sta) && radio=$(mesh_radio 5g) || return 1
+	[ "$(ubus call network.wireless status 2>/dev/null | jsonfilter -q -e "@.$radio.pending")" = false ] || return 1
+	mkdir -p "$MESH_RUN" && rm -f "$events" && ( umask 077; : > "$events" ) || return 1
+	ubus -S -t 130 listen wps_credentials > "$events" 2>/dev/null &
+	listener=$!
+	trap 'kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null; rm -f "$events"; exit 143' TERM INT HUP
+	end=$(($(fresh_uptime) + 130))
+	sleep 1
+	# It says 0 whatever comes of it, but anything else means that WPS does not run.
+	if ubus -t 5 call "wpa_supplicant.$ifname" wps_start '{"multi_ap":true}' >/dev/null 2>&1; then
+		while :; do
+			alive=1
+			kill -0 "$listener" 2>/dev/null || alive=
+			if satellite_received "$ifname" < "$events"; then
+				status=0
+				break
+			fi
+			[ -n "$alive" ] && [ "$(fresh_uptime)" -lt "$end" ] && [ "$(mesh_state)" = joining ] && ! fresh_expired || break
+			sleep 1
+		done
+	fi
+	kill "$listener" 2>/dev/null
+	wait "$listener" 2>/dev/null
+	trap - TERM INT HUP
+	rm -f "$events"
+	return $status
+}
+
+# satellite_network <ssid> <encryption> <key> <hidden>: whether these can be the main Wi-Fi of a band.
+satellite_network() {
+	[ -n "$1" ] && [ "$(printf '%s' "$1" | wc -c)" -le 32 ] || return 1
+	case "$2" in *[!a-z0-9+-]*) return 1 ;; esac
+	case "$2" in
+		none|owe*) ;;
+		# With a server for the logins there is more to it than a key.
+		psk*|sae*) [ -n "$3" ] || return 1 ;;
+		*) return 1 ;;
+	esac
+	case "$4" in ''|0|1) ;; *) return 1 ;; esac
+}
+
+# Put what was committed into effect. The connection to the main router goes away
+# with it, so the caller must not wait. The note stays until it is done.
+satellite_reload() {
+	setsid sh -c 'sleep 2
+		[ ! -x /etc/init.d/usteer ] || { /etc/init.d/usteer enable; /etc/init.d/usteer start; }
+		reload_config && rm -f "$0"' "$MESH_RUN/reload" </dev/null >/dev/null 2>&1 &
+}
+
+# Take over the settings on stdin and print "ok <hash>". Nothing changes unless all
+# of them are fine. An access point that has them already reloads nothing.
+satellite_apply() {
+	local payload="$MESH_RUN/payload.$$" keys="/etc/dropbear/authorized_keys.$$" shadow="/etc/shadow.mesh.$$" status
+	# An earlier one that was killed may have staged the hash without saving the settings.
+	uci -q revert tr3600_mesh
+	case "$(mesh_state)" in joining|satellite) ;; *) satellite_fail 'this router is not in a mesh'; return 1 ;; esac
+	mkdir -p "$MESH_RUN" && ( umask 077; cat > "$payload" ) && satellite_take
+	status=$?
+	rm -f "$payload" "$keys" "$shadow"
+	return $status
+}
+
+# The work of satellite_apply, with its names of files.
+satellite_take() {
+	local LC_ALL=C line key value seen= hash ip radio2 radio5 band2 band5 changed='usteer system network wireless tr3600_mesh' config
+	local version main_id main_name main_pubkey hostname root_hash country backhaul_ssid backhaul_key
+	local ssid2 encryption2 key2 hidden2 ssid5 encryption5 key5 hidden5
+	while IFS= read -r line; do
+		case "$line" in *=*) ;; *) satellite_fail 'a line of the settings has no value'; return 1 ;; esac
+		key=${line%%=*}
+		value=${line#*=}
+		seen="$seen $key"
+		case "$key" in
+			version) version=$value ;;
+			main_id) main_id=$value ;;
+			main_name) main_name=$value ;;
+			main_pubkey) main_pubkey=$value ;;
+			hostname) hostname=$value ;;
+			root_hash) root_hash=$value ;;
+			country) country=$value ;;
+			backhaul_ssid) backhaul_ssid=$value ;;
+			backhaul_key) backhaul_key=$value ;;
+			fh_2g_ssid) ssid2=$value ;;
+			fh_2g_encryption) encryption2=$value ;;
+			fh_2g_key) key2=$value ;;
+			fh_2g_hidden) hidden2=$value ;;
+			fh_5g_ssid) ssid5=$value ;;
+			fh_5g_encryption) encryption5=$value ;;
+			fh_5g_key) key5=$value ;;
+			fh_5g_hidden) hidden5=$value ;;
+			*) satellite_fail 'the settings have an unknown key'; return 1 ;;
+		esac
+	done < "$payload"
+	# The end of a connection that broke has no line break.
+	[ -z "$line" ] && [ "$seen" = "$SATELLITE_KEYS" ] && [ "$version" = 1 ] ||
+		{ satellite_fail 'the settings are incomplete or of another version'; return 1; }
+
+	[ -n "$main_id" ] || { satellite_fail 'main_id is not valid'; return 1; }
+	case "$main_pubkey" in 'ssh-ed25519 AAAA'*) ;; *) satellite_fail 'main_pubkey is not valid'; return 1 ;; esac
+	case "$hostname" in ''|-*|*[!A-Za-z0-9-]*) satellite_fail 'hostname is not valid'; return 1 ;; esac
+	[ "${#hostname}" -le 63 ] || { satellite_fail 'hostname is not valid'; return 1; }
+	# Empty if the main router has no password either.
+	case "$root_hash" in *[!A-Za-z0-9./\$=,*!_-]*) satellite_fail 'root_hash is not valid'; return 1 ;; esac
+	case "$country" in 00|[A-Z][A-Z]) ;; *) satellite_fail 'country is not valid'; return 1 ;; esac
+	satellite_network "$backhaul_ssid" psk2 "$backhaul_key" 1 && [ "${#backhaul_key}" -ge 8 ] && [ "${#backhaul_key}" -le 64 ] ||
+		{ satellite_fail 'the backhaul is not valid'; return 1; }
+	satellite_network "$ssid2" "$encryption2" "$key2" "$hidden2" || { satellite_fail 'the Wi-Fi of 2.4 GHz is not valid'; return 1; }
+	satellite_network "$ssid5" "$encryption5" "$key5" "$hidden5" || { satellite_fail 'the Wi-Fi of 5 GHz is not valid'; return 1; }
+
+	hash=$(md5sum < "$payload") && hash=${hash%% *} && [ "${#hash}" -eq 32 ] || return 1
+	ip=${SSH_CLIENT%% *}
+	case "$ip" in ''|*[!0-9.]*) ip=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@.data.dhcpserver') ;; esac
+
+	if [ "$(mesh_state)" = satellite ] && [ "$(uci -q get tr3600_mesh.link.applied)" = "$hash" ]; then
+		if [ -n "$ip" ] && [ "$(uci -q get tr3600_mesh.link.main_ip)" != "$ip" ]; then
+			uci -q set "tr3600_mesh.link.main_ip=$ip" && uci -q commit tr3600_mesh || satellite_revert tr3600_mesh
+		fi
+		echo "ok $hash"
+		# The last time it was saved, but the power or the session went away before the reload.
+		[ ! -e "$MESH_RUN/reload" ] || satellite_reload
+		return 0
+	fi
+
+	radio2=$(mesh_radio 2g) && radio5=$(mesh_radio 5g) && band2=$(mesh_fronthaul 2g) && band5=$(mesh_fronthaul 5g) &&
+		uci -q get wireless.mesh_bh_sta >/dev/null && uci -q get network.lan >/dev/null &&
+		uci -q get 'system.@system[0]' >/dev/null && uci -q get 'usteer.@usteer[0]' >/dev/null && grep -q '^root:[^:]*:' /etc/shadow ||
+		{ satellite_fail 'this router lacks a part that the settings are for'; return 1; }
+	( umask 077
+		printf '%s\n' "$main_pubkey" > "$keys" && sed "s|^root:[^:]*:|root:$root_hash:|" /etc/shadow > "$shadow" ) || return 1
+
+	[ "$country" != 00 ] || country=
+	satellite_set 'usteer.@usteer[0]' network lan &&
+		satellite_set 'system.@system[0]' hostname "$hostname" &&
+		satellite_set network.lan hostname "$hostname" &&
+		satellite_set "wireless.$radio2" country "$country" &&
+		satellite_set "wireless.$radio5" country "$country" &&
+		satellite_set "wireless.$band2" ssid "$ssid2" encryption "$encryption2" key "$key2" hidden "${hidden2:-0}" ieee80211k 1 bss_transition 1 &&
+		satellite_set "wireless.$band5" ssid "$ssid5" encryption "$encryption5" key "$key5" hidden "${hidden5:-0}" ieee80211k 1 bss_transition 1 &&
+		satellite_set wireless.mesh_bh_sta ssid "$backhaul_ssid" key "$backhaul_key" encryption psk2 wds 1 multi_ap 1 &&
+		uci -q set tr3600_mesh.link=link &&
+		satellite_set tr3600_mesh.link main_id "$main_id" main_name "$main_name" main_ip "$ip" applied "$hash" &&
+		satellite_set tr3600_mesh.node state satellite joining_since '' &&
+		: > "$MESH_RUN/reload" || { satellite_revert $changed; return 1; }
+	# The key before the password, as without either the main router could not come back.
+	# The state last: until then a satellite in the making still resets itself, and the
+	# main router sends the settings again.
+	mv "$keys" /etc/dropbear/authorized_keys && mv "$shadow" /etc/shadow || { satellite_revert $changed; return 1; }
+	for config in $changed; do
+		uci -q commit "$config" || { satellite_revert $changed; return 1; }
+	done
+	sync
+	# If the main router is gone already, the reload is still due.
+	trap '' PIPE
+	echo "ok $hash"
+	satellite_reload
+	return 0
+}
+
+# satellite_number <name>: a value of "iw link" on stdin, or null.
+satellite_number() {
+	local number
+	number=$(sed -n "s/^[[:space:]]*$1: \(-\{0,1\}[0-9][0-9.]*\) .*/\1/p" | head -n 1)
+	echo "${number:-null}"
+}
+
+# What the main router shows about this one, as JSON.
+satellite_report() {
+	local section ifname last= id= clients=0 count band backhaul=wired link=
+	for band in 2g 5g; do
+		section=$(mesh_fronthaul "$band") && ifname=$(mesh_ifname "$section") || continue
+		[ "$band" = 2g ] || id=$(tr -d ':\n' 2>/dev/null < "/sys/class/net/$ifname/address")
+		[ "$ifname" != "$last" ] || continue
+		last=$ifname
+		count=$(iw dev "$ifname" station dump 2>/dev/null | grep -c '^Station ')
+		clients=$((clients + count))
+	done
+	if ifname=$(mesh_ifname mesh_bh_sta); then
+		link=$(iw dev "$ifname" link 2>/dev/null)
+		# The bridge blocks it (4) while a cable leads to the main router. The question
+		# got here, so if not over this port, then over a cable.
+		[ "$(cat "/sys/class/net/$ifname/brport/state" 2>/dev/null)" != 3 ] || backhaul=wireless
+	fi
+	printf '{"id":"%s","model":"%s","hostname":"%s","applied":"%s","backhaul":"%s","signal":%s,"rx_rate":%s,"tx_rate":%s,"clients":%s}\n' \
+		"$id" "$(mesh_model)" "$(uci -q get 'system.@system[0].hostname' | sed 's/[\\"]/\\&/g')" "$(uci -q get tr3600_mesh.link.applied)" "$backhaul" \
+		"$(printf '%s\n' "$link" | satellite_number signal)" "$(printf '%s\n' "$link" | satellite_number 'rx bitrate')" \
+		"$(printf '%s\n' "$link" | satellite_number 'tx bitrate')" "$clients"
+}
+
+# Back to a fresh router. Never for one that is not in a mesh: it would lose the settings of its owner.
+satellite_leave() {
+	case "$(mesh_state)" in joining|satellite) ;; *) satellite_fail 'this router is not in a mesh'; return 1 ;; esac
+	firstboot -y
+	reboot
+}
