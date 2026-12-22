@@ -127,6 +127,8 @@ if key not in answers:
     print('Command failed: Not found', file=sys.stderr)
     sys.exit(4)
 answer = answers[key]
+if isinstance(answer, int):
+    sys.exit(answer)
 if answer is not None:
     print(answer if isinstance(answer, str) else json.dumps(answer))
 '''
@@ -268,7 +270,7 @@ class MeshShell(unittest.TestCase):
         return {key: value for key, value in saved.items() if key.startswith(config and config + '.')}
 
     def answer(self, answers):
-        """Add answers of ubus: {'network.wireless status': {...}}. Text is printed as it is, None prints nothing."""
+        """Add answers of ubus: {'network.wireless status': {...}}. Text is printed as it is, None prints nothing, a number is the exit status."""
         old = json.loads((self.root / 'ubus.json').read_text(encoding='utf-8'))
         self.write('ubus.json', json.dumps({**old, **answers}))
 
@@ -414,11 +416,12 @@ class FreshState(MeshShell):
         self.write('tmp/sysinfo/board_name', 'cudy,tr3000-v1\n')
         self.configure({**self.FRESH, **self.WIRELESS})
         self.radios('phy0-ap0', 'phy1-ap0')
+        self.answer({'service event': None})
         self.sessions(self.SESSIONS.partition('\n}\n')[0] + '\n}\n')
 
-    def radios(self, *names):
-        """Start the main Wi-Fi of 2.4 and 5 GHz on these interfaces; None is not up yet."""
-        self.answer({'network.wireless status': {f'radio{band}': {'up': bool(name), 'interfaces': [
+    def radios(self, *names, pending=False):
+        """Start the main Wi-Fi of 2.4 and 5 GHz on these interfaces; None is not up."""
+        self.answer({'network.wireless status': {f'radio{band}': {'up': bool(name), 'pending': pending, 'interfaces': [
             {'section': f'default_radio{band}', **({'ifname': name} if name else {})}]} for band, name in enumerate(names)}})
         self.answer({f'hostapd.{name} {method}': None for name in names if name for method in ('set_vendor_elements', 'update_beacon')})
 
@@ -438,8 +441,12 @@ class FreshState(MeshShell):
 
     def marks(self):
         """What hostapd was asked: interface, method and the elements."""
-        return [(call[2].removeprefix('hostapd.'), call[3], json.loads(call[4])['vendor_elements'] if len(call) > 4 else None)
-                for call in self.calls('ubus', 'call') if call[2].startswith('hostapd.')]
+        calls = [call[call.index('call') + 1:] for call in self.calls('ubus') if 'call' in call]
+        return [(call[0].removeprefix('hostapd.'), call[1], json.loads(call[2])['vendor_elements'] if len(call) > 2 else None)
+                for call in calls if call[0].startswith('hostapd.')]
+
+    def events(self):
+        return [json.loads(call[4]) for call in self.calls('ubus', 'call', 'service', 'event')]
 
     def first_boot(self, settings, shadow='root:::0:99999:7:::\n'):
         """Run the first start with these settings, and give the state after it."""
@@ -454,7 +461,12 @@ class FreshState(MeshShell):
         self.assertEqual(self.first_boot(self.NODE), 'fresh')
         self.assertEqual(self.first_boot({**self.NODE, **self.NOTES}), 'fresh')
         self.assertEqual(self.first_boot({}), 'fresh')
-        self.assertLess('95-tr3600-mesh', '98-tr3600-feeds')
+        # Later the notes of this first start would look like an earlier one.
+        own = [path.name for path in (FILES / 'etc/uci-defaults').iterdir() if path.name.endswith('-mesh')]
+        base = [path.name for path in (ROOT / 'files/etc/uci-defaults').glob('*-tr3600*')]
+        self.assertEqual(len(own), 1)
+        self.assertIn('99-tr3600', base)
+        self.assertLess(own[0], min(base))
 
     def test_kept_settings_upgrade_is_not_fresh(self):
         for note in ('tr3600_doh', 'lang'):
@@ -469,9 +481,31 @@ class FreshState(MeshShell):
             (self.root / archive).unlink()
 
     def test_a_known_state_stays(self):
-        self.write('sysupgrade.tgz', '')
-        for state in ('fresh', 'standalone', 'joining', 'satellite'):
-            self.assertEqual(self.first_boot({**self.NODE, 'tr3600_mesh.node.state': state}, 'root:x:1:0:99999:7:::\n'), state)
+        satellite = {'tr3600_mesh.020000000001': 'satellite', 'tr3600_mesh.020000000001.name': 'x'}
+        for archive in (False, True):
+            if archive:
+                self.write('sysupgrade.tgz', '')
+            for state, more in (('standalone', {}), ('standalone', satellite), ('joining', {}), ('satellite', {})):
+                for shadow in ('root:::0:99999:7:::\n', 'root:x:1:0:99999:7:::\n'):
+                    settings = {**self.NODE, **more, 'tr3600_mesh.node.state': state}
+                    self.assertEqual(self.first_boot(settings, shadow), state)
+                    self.assertEqual(self.settings(), settings)
+
+    def test_fresh_does_not_survive_an_upgrade_with_kept_settings(self):
+        # Somebody was logged in to start it, if only over SSH.
+        self.assertEqual(self.first_boot(self.FRESH), 'fresh')
+        for archive in ('sysupgrade.tgz', 'tmp/sysupgrade.tar'):
+            self.write(archive, '')
+            self.assertEqual(self.first_boot(self.FRESH), 'standalone', archive)
+            (self.root / archive).unlink()
+
+    def test_an_ssh_key_prevents_and_ends_fresh(self):
+        for keys, used in (('', False), ('\n  \n# ssh-ed25519 AAAA old\n \t# x\n', False), ('# mine\nssh-ed25519 AAAA me\n', True),
+                           ('  ssh-rsa AAAA', True)):
+            with self.subTest(keys=keys):
+                self.write('etc/dropbear/authorized_keys', keys)
+                self.assertEqual(self.first_boot(self.NODE), 'standalone' if used else 'fresh')
+                self.assertEqual(self.ends(), used)
 
     def test_usteer_runs_only_in_a_mesh(self):
         self.write('etc/init.d/usteer', FAKE_SHELL, 0o755)
@@ -563,8 +597,41 @@ class FreshState(MeshShell):
         self.assertEqual(self.fresh('fresh_end').returncode, 0)
         self.assertEqual((self.state(), shown(), self.settings('wireless')), ('standalone', before, self.WIRELESS))
         self.assertEqual(self.calls('wifi'), [])
-        # The init script hears of the new state only from this.
-        self.assertEqual(self.calls('reload_config'), [['reload_config']])
+        # The init script hears of the new state only from this. reload_config would reload other services too.
+        self.assertEqual(self.events(), [{'type': 'config.change', 'data': {'package': 'tr3600_mesh'}}])
+        self.assertEqual(self.calls('reload_config'), [])
+
+    def test_clearing_the_mark_fails_only_if_it_may_still_be_there(self):
+        self.assertEqual(self.run_mesh('advertise', 'off').returncode, 0)
+        for method in ('set_vendor_elements', 'update_beacon'):
+            self.radios('phy0-ap0', 'phy1-ap0')
+            self.answer({f'hostapd.phy0-ap0 {method}': 7})
+            self.write('calls', '')
+            self.assertNotEqual(self.run_mesh('advertise', 'off').returncode, 0, method)
+            self.assertIn(('phy1-ap0', 'update_beacon', None), self.marks())
+        self.radios(None, None)
+        self.assertEqual(self.run_mesh('advertise', 'off').returncode, 0)
+        # While netifd sets a radio up again, hostapd may still run the interface as it was.
+        self.radios(None, None, pending=True)
+        self.assertNotEqual(self.run_mesh('advertise', 'off').returncode, 0)
+
+    def test_clearing_the_mark_is_tried_again(self):
+        good = (self.root / 'ubus.json').read_text()
+        self.answer({'hostapd.phy1-ap0 set_vendor_elements': 7})
+        self.write('good.json', good)
+        self.tool('sleep', 'uci -q get tr3600_mesh.node.state >> "$MESH_ROOT/states"\ncp "$MESH_ROOT/good.json" "$MESH_ROOT/ubus.json"')
+        result = self.fresh('fresh_end')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(len(self.calls('sleep')), 1)
+        self.assertEqual(self.marks()[-2:], [('phy1-ap0', 'set_vendor_elements', ''), ('phy1-ap0', 'update_beacon', None)])
+        self.assertEqual((self.root / 'states').read_text(), 'standalone\n')
+
+    def test_a_mark_that_stays_does_not_keep_the_router_fresh(self):
+        self.answer({'hostapd.phy1-ap0 set_vendor_elements': 7})
+        result = self.fresh('fresh_end')
+        self.assertEqual((result.returncode, self.state(), len(self.events())), (0, 'standalone', 1))
+        self.assertIn('mark', result.stderr)
+        self.assertEqual(len(self.calls('sleep')), 4)
 
     def test_service_instances(self):
         init = self.root / 'etc/init.d/tr3600-mesh'
