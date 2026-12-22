@@ -28,7 +28,7 @@ SEED = (ROOT / 'config.seed').read_text(encoding='utf-8')
 
 # The places the scripts use on a router. Longer names that start with one of them count too.
 PLACES = re.compile(r'(?<![\w.])/(?:usr/lib(?:exec)?/tr3600-mesh|etc/config/(?:tr3600_mesh|wireless)|etc/(?:tr3600-mesh|shadow|dropbear|init\.d)|var/run/tr3600-mesh'
-                    r'|sys/class/net|proc/uptime|usr/share/libubox|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar))')
+                    r'|sys/class/net|proc/uptime|usr/share/libubox|sysupgrade\.tgz|tmp/(?:sysinfo|dhcp\.leases|sysupgrade\.tar|luci-indexcache))')
 
 # Every fake first adds its name and arguments to the calls. One write per call keeps them apart.
 FAKE_SHELL = '''#!/bin/sh
@@ -1594,6 +1594,12 @@ class Satellite(MeshShell):
         (self.root / 'var/run/tr3600-mesh/contact').unlink()
         self.assertEqual(self.watch(3, code='satellite_report >/dev/null'), [(3, 'renew')])
 
+    def test_luci_sees_that_this_is_a_satellite_now(self):
+        # A page for the login may have been asked for before, and LuCI has kept its menu since.
+        self.write('tmp/luci-indexcache.0000abcd.json', '{}')
+        self.satellite()
+        self.assertFalse((self.root / 'tmp/luci-indexcache.0000abcd.json').exists())
+
     def test_the_daemon_looks_once_a_minute(self):
         self.satellite()
         self.answer({'network.interface.lan status': {'data': {'dhcpserver': '192.0.2.1'}}})
@@ -3109,6 +3115,269 @@ exec "$MESH_ROOT/bin/python/ubus" "$@"
             watch.send_signal(signal.SIGTERM)
             self.assertNotEqual(watch.wait(10), 0)
         self.assertEqual((self.listeners(), (self.root / 'var/run/tr3600-mesh/radar').exists()), ([], False))
+
+
+class Page(MainRouter):
+    """What the page asks for, and what it shows."""
+    READ, WRITE = {'status', 'progress'}, {'scan', 'add', 'reboot', 'remove', 'forget', 'restore160', 'leave'}
+    VIEW = FILES / 'www/luci-static/resources/view/network/tr3600-mesh.js'
+    IDLE = {'tr3600-mesh-job': {'instances': {'job': {'running': False}}}}
+    BUSY = {'tr3600-mesh-job': {'instances': {'job': {'running': True}}}}
+
+    def setUp(self):
+        super().setUp()
+        self.answer({'service list': self.IDLE, 'service set': None})
+
+    def rpc(self, method, stdin='{}'):
+        result = self.execute(self.root / 'usr/libexec/rpcd/tr3600.mesh', 'call', method, stdin=stdin if isinstance(stdin, str) else json.dumps(stdin))
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return json.loads(result.stdout)
+
+    def command(self, code):
+        """Replace the command line of the mesh."""
+        self.write('usr/libexec/tr3600-mesh', FAKE_SHELL + code + '\n', 0o755)
+
+    def jobs(self):
+        return [json.loads(call[4])['instances']['job']['command'] for call in self.calls('ubus', 'call', 'service', 'set')]
+
+    def run_job(self):
+        """What procd does with the job that was started last."""
+        program, *arguments = self.jobs()[-1]
+        self.assertEqual(program, '/usr/libexec/rpcd/tr3600.mesh')
+        return self.execute(self.root / program[1:], *arguments)
+
+    def test_rpc_methods_match_acl_and_view(self):
+        listed = json.loads(self.execute(self.root / 'usr/libexec/rpcd/tr3600.mesh', 'list').stdout)
+        acl = json.loads((FILES / 'usr/share/rpcd/acl.d/luci-app-tr3600-mesh.json').read_text())['luci-app-tr3600-mesh']
+        declared = re.findall(r"rpc\.declare\(\{ object: 'tr3600\.mesh', method: '(\w+)'(?:, params: \['(\w+)'\])?", self.VIEW.read_text(encoding='utf-8'))
+        self.assertEqual((set(acl['read']['ubus']['tr3600.mesh']), set(acl['write']['ubus']['tr3600.mesh'])), (self.READ, self.WRITE))
+        self.assertEqual(set(listed), self.READ | self.WRITE)
+        self.assertEqual({name: list(arguments) for name, arguments in listed.items()}, {name: [argument] if argument else [] for name, argument in declared})
+
+    def test_bad_arguments_are_refused(self):
+        self.command('')
+        for value in ('', self.NEW.upper(), self.NEW[:-1], self.NEW + ':01', self.NEW.replace(':', '-'), f'{self.NEW}; reboot', f'{self.NEW}\n{self.NEW}', 5, None, [self.NEW]):
+            self.assertIs(self.rpc('add', {'bssid': value})['ok'], False, value)
+        for method in ('reboot', 'remove', 'forget'):
+            for value in ('', self.ID.upper(), self.ID[:-1], self.ID + '0', '-' + self.ID[1:], '../' + self.ID[3:], None):
+                self.assertIs(self.rpc(method, {'id': value})['ok'], False, value)
+            self.assertIs(self.rpc(method, '')['ok'], False)
+        self.assertIs(self.rpc('daemon')['ok'], False)
+        self.assertEqual((self.calls('tr3600-mesh'), self.jobs()), ([], []))
+
+    def test_the_answers_of_the_command_line_are_passed_on(self):
+        self.configure(self.SATELLITE)
+        self.assertEqual(self.rpc('status'), json.loads(self.run_mesh('status').stdout))
+        self.assertEqual(self.rpc('progress'), {'ok': True, 'recent': False, 'pair': {}, 'job': {}})
+        self.write('var/run/tr3600-mesh/pair.json', '{"stage": "done", "message": "x"}')
+        self.assertEqual(self.rpc('progress'), {'ok': True, 'recent': True, 'pair': {'stage': 'done', 'message': 'x'}, 'job': {}})
+        os.utime(self.root / 'var/run/tr3600-mesh/pair.json', (1, 1))
+        self.assertIs(self.rpc('progress')['recent'], False)
+        self.command('exit 1')
+        for method in ('status', 'progress'):
+            self.assertIs(self.rpc(method)['ok'], False)
+
+    def test_everything_slow_is_a_job(self):
+        self.command('echo "{}"')
+        for method, argument in (('scan', {}), ('restore160', {}), ('leave', {}), ('add', {'bssid': self.NEW}), ('remove', {'id': self.ID}), ('forget', {'id': self.ID}), ('reboot', {'id': self.ID})):
+            with self.subTest(method=method):
+                self.write('calls', '')
+                self.answer({'service list': self.IDLE})
+                self.assertEqual(self.rpc(method, argument), {'ok': True, 'message': ''})
+                self.assertEqual(self.calls('tr3600-mesh'), [])
+                self.answer({'service list': self.BUSY})
+                job = self.rpc('progress')['job']
+                target = next(iter(argument.values()), '')
+                self.assertEqual((job['method'], job['target'], job['state']), (method, target, 'running'))
+                self.assertEqual(self.jobs(), [['/usr/libexec/rpcd/tr3600.mesh', 'run', job['id'], method, target]])
+                # One at a time.
+                self.assertIs(self.rpc('scan')['ok'], False)
+                self.assertEqual(len(self.jobs()), 1)
+                self.write('calls', '')
+                self.execute(self.root / 'usr/libexec/rpcd/tr3600.mesh', 'run', job['id'], method, target)
+                self.assertEqual(self.calls('tr3600-mesh'), [['tr3600-mesh', method] + ([target] if target else [])])
+
+    def test_a_job_that_cannot_start_says_so(self):
+        self.answer({'service set': 1})
+        self.assertIs(self.rpc('scan')['ok'], False)
+        self.command('echo "{}"')
+        self.assertEqual(self.rpc('progress')['job']['state'], 'failed')
+
+    def test_the_outcome_of_a_job(self):
+        routers = '[ { "bssid": "x", "signal": -50 } ]'
+        hint = '5G 因雷达暂时降为 80 MHz，请在 30 分钟后重启路由器以恢复'
+        for method, code, state, message in (
+                ('scan', f"echo '{routers}'", 'done', ''), ('scan', 'echo 搜索失败 >&2; exit 1', 'failed', '搜索失败'),
+                # Even what succeeds may have something to say; what is for the log stays there.
+                ('remove', f'echo "udhcpc: sending" >&2; echo "{hint}" >&2', 'done', hint),
+                ('remove', 'echo "a\\"b" >&2; echo "名称 \\"b\\"" >&2; echo 二 >&2; exit 1', 'failed', '名称 "b"\n二'),
+                ('remove', 'echo "Segmentation fault" >&2; exit 1', 'failed', '操作没有成功，原因见系统日志')):
+            with self.subTest(code=code):
+                self.command(f'[ "$1" != progress ] || {{ echo "{{}}"; exit 0; }}\n{code}')
+                self.rpc(method, {'id': self.ID})
+                log = self.run_job()
+                self.assertEqual((log.returncode, log.stdout, bool(log.stderr)), (0, '', '>&2' in code))
+                job = self.rpc('progress')['job']
+                self.assertEqual((job['state'], job['message'], job.get('routers')), (state, message, json.loads(routers) if (method, state) == ('scan', 'done') else None))
+
+    def test_a_job_that_was_killed_ends(self):
+        self.command('echo "{}"')
+        self.rpc('scan')
+        self.assertEqual((self.rpc('progress')['job']['state'], self.rpc('progress')['job']['method']), ('failed', 'scan'))
+
+    def test_menu(self):
+        menu = json.loads((FILES / 'usr/share/luci/menu.d/luci-app-tr3600-mesh.json').read_text(encoding='utf-8'))
+        home = json.loads((ROOT / 'package/luci-app-tr3600-home/files/usr/share/luci/menu.d/luci-app-tr3600-home.json').read_text(encoding='utf-8'))
+        self.assertEqual({path: entry['title'] for path, entry in menu.items()}, {'admin/network/tr3600_mesh': 'Mesh 组网', 'admin/tr3600_mesh': 'Mesh 组网'})
+        self.assertNotIn('uci', menu['admin/network/tr3600_mesh']['depends'])
+        # The first page after the login is the one with the lowest order.
+        first = menu['admin/tr3600_mesh']
+        self.assertLess(first['order'], home['admin/home']['order'])
+        self.assertEqual(first['depends']['uci'], {'tr3600_mesh': {'node': {'state': 'satellite'}}})
+
+    def node(self, code):
+        """Run code with the pure part of the page. The elements are lists, and like in LuCI a plain string would be HTML."""
+        page = self.VIEW.read_text(encoding='utf-8')
+        source = page[page.index('/* ---- pure part'):page.index('/* ---- the page itself')]
+        stubs = """const E = (tag, attrs, children) => { if (!Array.isArray(children)) throw new Error('HTML from a string'); return { tag, attrs, children }; };
+            const text = node => Array.isArray(node) ? node.map(text).join('') : typeof node === 'object' ? text(node.children) : String(node);
+            const all = (node, tag) => Array.isArray(node) ? node.flatMap(child => all(child, tag)) : typeof node === 'object' ? [...(node.tag === tag ? [node] : []), ...all(node.children, tag)] : [];
+            const buttons = nodes => all(nodes, 'button').filter(node => node.attrs.disabled == null).map(text);"""
+        done = subprocess.run(['node', '-e', f'{stubs}{source}; console.log(JSON.stringify((() => {{ {code} }})()))'], capture_output=True, encoding='utf-8')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def shows(self, status, view=None):
+        """The text, the buttons that work and the links of the page."""
+        return self.node(f"const parts = renderState({json.dumps(status)}, {json.dumps(view or {})}); return [text(parts), buttons(parts), all(parts, 'a').map(node => node.attrs.href)];")
+
+    DFS = {'downgraded': False, 'home': '', 'auto': False}
+    ONLINE = {'id': MainRouter.ID, 'name': '客厅 <b>', 'ip': MainRouter.IP, 'online': True, 'age': 5, 'model': 'tr3000', 'hostname': '', 'applied': '', 'backhaul': 'wireless',
+              'signal': -52, 'rx_rate': 1200.9, 'tx_rate': 960, 'clients': 3}
+    OFFLINE = {**ONLINE, 'id': 'f' * 12, 'name': '卧室', 'online': False, 'ip': '192.0.2.1/x', 'model': ''}
+    LEADER = {'role': 'main', 'eligible': True, 'message': '', 'dfs': DFS, 'satellites': [ONLINE, OFFLINE]}
+    SEARCH = '搜索附近的路由器'
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_parses(self):
+        done = subprocess.run(['node', '--check', str(self.VIEW)], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_states(self):
+        shown, buttons, links = self.shows(self.LEADER)
+        for expected in ('子路由', '客厅 <b>', '在线', '无线（5G）', '-52 dBm', '1201 Mbps', '3 台', '卧室', '离线'):
+            self.assertIn(expected, shown)
+        self.assertEqual((buttons, links), (['重启', '移除', '移除', '忘记', self.SEARCH], [f'http://{self.IP}/']))
+        # Nothing else can be started meanwhile.
+        self.assertEqual(self.shows(self.LEADER, {'job': {'method': 'scan'}})[1], [])
+
+        shown, buttons, links = self.shows({'role': 'satellite', 'eligible': False, 'message': '', 'dfs': self.DFS, 'main_name': '客厅', 'main_ip': '192.0.2.1',
+                                            'backhaul': 'wired', 'signal': None, 'rx_rate': None, 'tx_rate': None, 'clients': 2, 'satellites': []})
+        self.assertIn('由 客厅 管理', shown)
+        self.assertIn('有线', shown)
+        self.assertEqual((buttons, links), (['退出组网（恢复出厂）'], ['http://192.0.2.1/']))
+        self.assertEqual(self.shows({'role': 'satellite', 'main_ip': 'javascript:alert(1)'})[2], [])
+
+        message = self.MESSAGE.strip()
+        shown, buttons, _ = self.shows({'role': 'standalone', 'eligible': False, 'message': message, 'dfs': self.DFS, 'satellites': []})
+        self.assertIn(message, shown)
+        self.assertEqual(buttons, [])
+        # Neither depends on the other: the list stays, and a message may be there while all is fine.
+        shown, buttons, _ = self.shows({**self.LEADER, 'eligible': False, 'message': message})
+        self.assertIn(message, shown)
+        self.assertEqual(buttons, ['重启', '移除', '移除', '忘记'])
+        shown, buttons, _ = self.shows({**self.LEADER, 'message': '长时间离线'})
+        self.assertIn('长时间离线', shown)
+        self.assertIn(self.SEARCH, buttons)
+        for status in (None, {'ok': False, 'message': ''}):
+            self.assertEqual(self.shows(status)[1], [])
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_after_a_radar(self):
+        for dfs, texts, button in (({'home': '52 EHT160', 'auto': False}, ['因雷达暂时降为 80 MHz', '不会自动恢复'], '恢复 160 MHz'),
+                                   ({'home': '52 EHT160', 'auto': True}, ['因雷达暂时降为 80 MHz', '自动切回'], None),
+                                   # It was not wider than that before.
+                                   ({'home': '100 HE80', 'auto': False}, ['因雷达暂时换了信道'], '恢复原来的信道 100')):
+            shown, buttons, _ = self.shows({**self.LEADER, 'dfs': {'downgraded': True, **dfs}})
+            for text in texts:
+                self.assertIn(text, shown)
+            self.assertEqual([name for name in buttons if '恢复' in name], [button] if button else [])
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_of_a_search(self):
+        found = [{'bssid': self.NEW, 'model': 'tr3000', 'signal': -80}]
+        shown, buttons, _ = self.shows(self.LEADER, {'routers': found})
+        for expected in ('Cudy TR3000', '0A:BC', '-80 dBm（弱'):
+            self.assertIn(expected, shown)
+        self.assertEqual(buttons[-1], '添加')
+        self.assertNotIn('添加', self.shows({**self.LEADER, 'eligible': False}, {'routers': found})[1])
+        for expected in ('没有找到', '恢复出厂', '没有登录过', '通电', '附近'):
+            self.assertIn(expected, self.shows(self.LEADER, {'routers': []})[0])
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_only_addresses_become_links(self):
+        self.assertEqual(self.node("return ['192.0.2.1', '255.0.10.99', '256.0.2.1', '192.0.2', '192.0.2.1.', '192.0.2.1.5', '192.0.2.1@x', '192.0.2.01', '', null].map(isIPv4)"),
+                         [True, True] + [False] * 8)
+
+    def views(self, *answers, first=None):
+        """What the page says after each answer of "progress"."""
+        return self.node(f"""let view = {f'firstView({json.dumps(first)})' if first else 'begin({ seen: "old" }, "add")'};
+            return {json.dumps(answers)}.map(answer => {{ view = answer ? advance(view, answer) : {{ ...view, lost: true }};
+                return [text(renderProgress(view)), isBusy(view), !!view.refresh, view.routers || null]; }});""")
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_of_a_pairing(self):
+        job = {'id': 'new', 'method': 'add', 'state': 'done', 'message': ''}
+        going = {'stage': 'pairing', 'message': '正在等待'}
+        waiting, lost, sending, done, later = self.views({'pair': going, 'job': job}, None, {'pair': {'stage': 'provisioning', 'message': '正在发送'}, 'job': job},
+                                                         *[{'pair': {'stage': 'done', 'message': '已添加 x'}, 'job': job}] * 2)
+        self.assertIn('正在等待', waiting[0])
+        self.assertIn('WPS', waiting[0])
+        # A lost connection is normal then.
+        self.assertIn('正在等待', lost[0])
+        self.assertIn('正在自动重连', lost[0])
+        self.assertIn('正在发送', sending[0])
+        self.assertNotIn('重连', sending[0])
+        self.assertIn('已添加 x', done[0])
+        self.assertEqual([view[1:3] for view in (waiting, lost, sending, done, later)], [[True, True], [True, True], [True, False], [False, True], [False, False]])
+
+        # It may fail before anybody has asked how it goes.
+        failed = {'stage': 'failed', 'message': '没有响应'}
+        self.assertIn('没有响应', self.views({'pair': failed, 'job': job})[0][0])
+        # On a page that was opened again: what goes on and what has just failed, but nothing old.
+        for recent, pair, expected in ((True, going, '正在等待'), (True, failed, '没有响应'), (False, failed, ''), (True, {'stage': 'done', 'message': 'x'}, '')):
+            answer = {'recent': recent, 'pair': pair, 'job': job}
+            shown = self.views(answer, first=answer)[0][0]
+            self.assertIn(expected, shown)
+            self.assertEqual(bool(expected), bool(shown))
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_of_a_job(self):
+        idle = {'pair': {}, 'job': {'id': 'old', 'method': 'scan', 'state': 'done', 'message': '', 'routers': []}}
+        job = lambda method, state, message='', **more: {'pair': {}, 'job': {'id': 'new', 'method': method, 'state': state, 'message': message, **more}}
+        # Somebody may have started it on another page.
+        nothing, running, done, later = self.views(idle, job('remove', 'running'), job('remove', 'done', '在 30 分钟后重启'), job('remove', 'done', '在 30 分钟后重启'), first=idle)
+        self.assertEqual(nothing, ['', False, False, None])
+        self.assertEqual(running[1], True)
+        self.assertRegex(done[0], '已移除.*\n在 30 分钟后重启')
+        self.assertEqual((done[1:3], later[0], later[2]), ([False, True], done[0], False))
+        self.assertIn('移除失败：没有响应', self.views(job('remove', 'failed', '没有响应'), first=idle)[0][0])
+        self.assertEqual(self.views(job('scan', 'done', routers=[1]), first=idle)[0][3], [1])
+        # The answer to the call was lost: the next one tells whether it got there.
+        for answer, expected in ((idle, '没有收到请求'), (job('scan', 'running'), '正在搜索')):
+            shown = self.node(f"return text(renderProgress(advance({{ ...begin({{ seen: 'old' }}, 'scan'), unsure: true, lost: true }}, {json.dumps(answer)})))")
+            self.assertIn(expected, shown)
+
+    @unittest.skipUnless(shutil.which('node'), 'node not found')
+    def test_view_asks_before_it_does_harm(self):
+        item = {**self.ONLINE, 'bssid': self.NEW}
+        asked = self.node(f"return Object.fromEntries(['scan', 'add', 'reboot', 'remove', 'forget', 'restore160', 'leave'].map(name => [name, question(name, {json.dumps(item)}, {{ satellites: [1] }})]))")
+        self.assertIsNone(asked.pop('scan'))
+        for method, words in {'add': ('2–5 分钟', 'WPS', '断开几秒'), 'reboot': ('断网',), 'remove': ('恢复出厂', '最后一台'), 'forget': ('仍然连着', '移除', '最后一台'),
+                              'restore160': ('60 秒', '不能保证'), 'leave': ('恢复出厂', '清除')}.items():
+            for word in words:
+                self.assertIn(word, ''.join(filter(None, asked[method][3])), method)
 
 
 @unittest.skipUnless(shutil.which(UCODE[0]), 'ucode interpreter not found')

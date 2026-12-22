@@ -1,0 +1,7 @@
+{
+  "luci-app-tr3600-mesh": {
+    "description": "Mesh of Cudy TR3600 and TR3000 routers",
+    "read": { "ubus": { "tr3600.mesh": [ "status", "progress" ] } },
+    "write": { "ubus": { "tr3600.mesh": [ "scan", "add", "reboot", "remove", "forget", "restore160", "leave" ] } }
+  }
+}

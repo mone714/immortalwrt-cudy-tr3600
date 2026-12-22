@@ -152,6 +152,9 @@ satellite_reload() {
 		[ ! -e "$MESH_RUN/reload" ] || mv "$MESH_RUN/reload" "$MESH_RUN/reloading" ) 9> "$MESH_RUN/lock" || return 0
 	# The answer to the main router has to get out first: its connection goes away now.
 	sleep 2
+	# LuCI keeps its menu here until a restart, also what a page for the login has made of the
+	# state before. With it nobody would see that this is a satellite now.
+	rm -f /tmp/luci-indexcache.*
 	reload_config
 	# It may take a while to start, so not before the rest.
 	[ ! -x /etc/init.d/usteer ] || /etc/init.d/usteer start

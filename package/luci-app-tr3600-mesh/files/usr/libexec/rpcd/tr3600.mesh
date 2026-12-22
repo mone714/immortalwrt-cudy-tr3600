@@ -1,0 +1,158 @@
+#!/bin/sh
+# The mesh for its page in LuCI. rpcd kills a call after 30 seconds, and LuCI does not even
+# wait that long, but a satellite may take longer to answer. So whatever is not only read
+# runs as a job: a service of its own for procd, like a pairing, because rpcd may be
+# restarted meanwhile. The page gets the outcome from "progress".
+. /usr/share/libubox/jshn.sh
+. /usr/lib/tr3600-mesh/common.sh
+. /usr/lib/tr3600-mesh/fresh.sh
+MESH=/usr/libexec/tr3600-mesh
+JOB=tr3600-mesh-job
+
+reply() {
+	json_init
+	json_add_boolean ok "$1"
+	json_add_string message "$2"
+	json_dump
+}
+
+# job_note <running|done|failed> <message> [routers]: the state of the job in id, method and target.
+job_note() {
+	local text
+	json_init
+	json_add_string id "$id"
+	json_add_string method "$method"
+	json_add_string target "$target"
+	json_add_string state "$1"
+	json_add_string message "$2"
+	text=$(json_dump)
+	[ -z "$3" ] || text="${text%\}}, \"routers\": $3 }"
+	fresh_note job.json "$text"
+}
+
+# Does procd run a job?
+job_running() {
+	[ "$(ubus call service list "{\"name\":\"$JOB\"}" 2>/dev/null | jsonfilter -q -e "@[\"$JOB\"].instances.job.running")" = true ]
+}
+
+job_value() { jsonfilter -q -i "$MESH_RUN/job.json" -e "@.$1" 2>/dev/null; }
+
+# job_start <method> [target]
+job_start() {
+	local method=$1 target=$2 id
+	id=$(fresh_uptime)-$$
+	mesh_run_dir || { reply 0 '无法开始操作，请重试'; return; }
+	(
+		flock -n 9 && ! job_running || { reply 0 '上一项操作还没有完成，请稍候'; exit; }
+		job_note running ''
+		json_init
+		json_add_string name "$JOB"
+		json_add_object instances
+		json_add_object job
+		json_add_array command
+		json_add_string '' /usr/libexec/rpcd/tr3600.mesh
+		json_add_string '' run
+		json_add_string '' "$id"
+		json_add_string '' "$method"
+		json_add_string '' "$target"
+		json_close_array
+		json_add_boolean stderr 1
+		json_close_object
+		json_close_object
+		ubus call service set "$(json_dump)" >/dev/null ||
+			{ job_note failed '无法开始操作，请重试'; reply 0 '无法开始操作，请重试'; exit; }
+		reply 1 ''
+	) 9> "$MESH_RUN/job.lock"
+}
+
+# What the user gets to read is in Chinese, the rest is for the log.
+job_message() {
+	local LC_ALL=C line
+	while IFS= read -r line; do
+		case "$line" in *[!\ -~]*) printf '%s\n' "$line" ;; esac
+	done < "$1"
+}
+
+# job_run <id> <method> [target]: the job itself. A command may have something to say even if it succeeds.
+job_run() {
+	local id=$1 method=$2 target=$3 state=done message routers=
+	mesh_run_dir || return 1
+	"$MESH" "$method" ${target:+"$target"} </dev/null > "$MESH_RUN/job.out" 2> "$MESH_RUN/job.err" || state=failed
+	cat "$MESH_RUN/job.err" >&2
+	message=$(job_message "$MESH_RUN/job.err")
+	if [ "$state" = failed ]; then
+		message=${message:-操作没有成功，原因见系统日志}
+	elif [ "$method" = scan ]; then
+		routers=$(cat "$MESH_RUN/job.out")
+	fi
+	rm -f "$MESH_RUN/job.out" "$MESH_RUN/job.err"
+	job_note "$state" "$message" "$routers"
+}
+
+# If the job was killed, nobody else would end it.
+job_check() {
+	local id method target
+	[ "$(job_value state)" = running ] || return 0
+	(
+		# While job_start has the lock, procd may not know of the job yet.
+		flock -n 9 && ! job_running && [ "$(job_value state)" = running ] || exit 0
+		id=$(job_value id)
+		method=$(job_value method)
+		target=$(job_value target)
+		job_note failed '操作意外中断，请重试'
+	) 9> "$MESH_RUN/job.lock"
+}
+
+status() {
+	local text
+	text=$("$MESH" status 2>/dev/null) && [ -n "$text" ] || { reply 0 '无法读取 Mesh 状态'; return; }
+	printf '%s\n' "$text"
+}
+
+# "recent": the pairing has changed within ten minutes, so its end may be news to a page that was opened again.
+progress() {
+	local pair job recent=false
+	pair=$("$MESH" progress 2>/dev/null) && [ -n "$pair" ] || { reply 0 '无法读取进度'; return; }
+	[ -z "$(find "$MESH_RUN/pair.json" -mmin -10 2>/dev/null)" ] || recent=true
+	job_check
+	job=$(cat "$MESH_RUN/job.json" 2>/dev/null)
+	[ -n "$job" ] || job='{}'
+	printf '{"ok":true,"recent":%s,"pair":%s,"job":%s}\n' "$recent" "$pair" "$job"
+}
+
+# argument <name>: from the call on stdin.
+argument() { jsonfilter -q -e "@.$1" 2>/dev/null; }
+
+add() {
+	local LC_ALL=C hex='[0-9a-f][0-9a-f]' bssid
+	bssid=$(argument bssid)
+	case "$bssid" in
+		$hex:$hex:$hex:$hex:$hex:$hex) job_start add "$bssid" ;;
+		*) reply 0 '路由器地址无效，请重新搜索' ;;
+	esac
+}
+
+# manage <method>: something with one satellite.
+manage() {
+	local LC_ALL=C id
+	id=$(argument id)
+	case "$id" in
+		*[!0-9a-f]*) ;;
+		????????????) job_start "$1" "$id"; return ;;
+	esac
+	reply 0 '子路由编号无效，请刷新页面'
+}
+
+case "$1" in
+	list) echo '{"status":{},"progress":{},"scan":{},"add":{"bssid":""},"reboot":{"id":""},"remove":{"id":""},"forget":{"id":""},"restore160":{},"leave":{}}' ;;
+	call) case "$2" in
+		status) status ;;
+		progress) progress ;;
+		add) add ;;
+		reboot|remove|forget) manage "$2" ;;
+		scan|restore160|leave) job_start "$2" ;;
+		*) reply 0 '不支持的操作' ;;
+	esac ;;
+	run) shift; job_run "$@" ;;
+	*) exit 1 ;;
+esac

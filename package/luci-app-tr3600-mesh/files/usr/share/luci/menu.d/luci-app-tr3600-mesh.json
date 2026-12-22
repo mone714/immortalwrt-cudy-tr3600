@@ -1,0 +1,17 @@
+{
+  "admin/network/tr3600_mesh": {
+    "title": "Mesh 组网",
+    "order": 16,
+    "action": { "type": "view", "path": "network/tr3600-mesh" },
+    "depends": { "acl": [ "luci-app-tr3600-mesh" ] }
+  },
+  "admin/tr3600_mesh": {
+    "title": "Mesh 组网",
+    "order": 0,
+    "action": { "type": "view", "path": "network/tr3600-mesh" },
+    "depends": {
+      "acl": [ "luci-app-tr3600-mesh" ],
+      "uci": { "tr3600_mesh": { "node": { "state": "satellite" } } }
+    }
+  }
+}
